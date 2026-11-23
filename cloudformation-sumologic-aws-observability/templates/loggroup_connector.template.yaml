@@ -128,6 +128,8 @@ Resources:
                 - lambda.amazonaws.com
             Action:
               - sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
       Policies:
         - PolicyName: LambdaExecutionPolicy
           PolicyDocument:
@@ -154,7 +156,7 @@ Resources:
     Properties:
       Code:
         S3Bucket: !FindInMap [ RegionMap, !Ref 'AWS::Region', bucketname ]
-        S3Key: "sumologic-aws-observability/functions/loggroup-lambda-connector/v1.0.16/loggroup-lambda-connector.zip"
+        S3Key: "sumologic-aws-observability/functions/loggroup-lambda-connector/v1.0.17/loggroup-lambda-connector.zip"
       Handler: loggroup-lambda-connector.handler
       Runtime: nodejs24.x
       MemorySize: 128
@@ -172,7 +174,7 @@ Resources:
   SumoLogGroupLambdaEventRule:
     Type: AWS::Events::Rule
     Properties:
-      Description: Auto subscribe new CloudWatch log groups
+      Description: Auto subscribe new and newly tagged CloudWatch log groups
       Name: !Join
         - ""
         - - "sumo-log-group-"
@@ -191,6 +193,8 @@ Resources:
             - logs.amazonaws.com
           eventName:
             - CreateLogGroup
+            - TagResource
+            - TagLogGroup
       Targets:
         - Arn: !GetAtt SumoLogGroupLambdaConnector.Arn
           Id: Main
@@ -298,6 +302,8 @@ Resources:
       DESTINATION_ARN: !Ref DestinationArnValue
       LOG_GROUP_PATTERN: !Ref LogGroupPattern
       ROLE_ARN: !Ref RoleArn
+      # Changing the tag filter runs the backfill again, so existing log groups with the new tags are subscribed.
+      LOG_GROUP_TAGS: !Join [ ",", !Ref LogGroupTags ]
 
 Outputs:
   SumoLogGroupLambdaConnector:

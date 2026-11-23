@@ -90,9 +90,6 @@ Conditions:
   lookup_eip: !And
     - !Condition new_vpc
     - !Condition eip_provided
-  use_helper: !Or
-    - !Condition existing_vpc
-    - !Condition lookup_eip
 
 Mappings:
   # AWS Observability reads the network details from this fixed path. Customers can also publish ExistingVPC inputs
@@ -324,7 +321,6 @@ Resources:
   # ---------------------------------------------------------------
   StaticIpNetworkSetupRole:
     Type: AWS::IAM::Role
-    Condition: use_helper
     Metadata:
       cfn_nag:
         rules_to_suppress:
@@ -361,6 +357,7 @@ Resources:
                   - ec2:DescribeVpcs
                   - ec2:DescribeVpcAttribute
                   - ec2:DescribeSecurityGroups
+                  - cloudformation:DescribeStacks
                 Resource: '*'
               - Effect: Allow
                 Action:
@@ -408,6 +405,7 @@ Resources:
                     aws:ResourceTag/CreatedBy: sumologic-awso
               - Effect: Allow
                 Action:
+                  - ssm:GetParameter
                   - ssm:GetParameters
                   - ssm:PutParameter
                   - ssm:AddTagsToResource
@@ -427,7 +425,6 @@ Resources:
 
   StaticIpNetworkSetupFunction:
     Type: AWS::Lambda::Function
-    Condition: use_helper
     Metadata:
       cfn_nag:
         rules_to_suppress:
@@ -491,54 +488,24 @@ Resources:
         - Key: CreatedBy
           Value: sumologic-awso
 
-  SSMPrivateSubnetIds:
-    Type: AWS::SSM::Parameter
-    Condition: new_vpc
-    Properties:
-      Name: !Sub
-        - "${SSMPrefix}/private-subnet-ids"
-        - SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
-      Type: StringList
-      Description: "Private subnets (routed through NAT Gateway) for SumoLogic AWS Observability Lambda functions."
-      Value: !Join [ ",", [ !Ref PrivateSubnetA, !Ref PrivateSubnetB ] ]
-
-  SSMSecurityGroupId:
-    Type: AWS::SSM::Parameter
-    Condition: new_vpc
-    Properties:
-      Name: !Sub
-        - "${SSMPrefix}/security-group-id"
-        - SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
-      Type: String
-      Description: "Security group for SumoLogic AWS Observability Lambda functions."
-      Value: !GetAtt LambdaSecurityGroup.GroupId
-
-  SSMVpcId:
-    Type: AWS::SSM::Parameter
-    Condition: new_vpc
-    Properties:
-      Name: !Sub
-        - "${SSMPrefix}/vpc-id"
-        - SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
-      Type: String
-      Description: "VPC for SumoLogic AWS Observability Lambda functions."
-      Value: !Ref VPC
-
-  # Written last, AWS Observability treats the network as configured only once this parameter exists.
-  SSMNatPublicIp:
-    Type: AWS::SSM::Parameter
+  # Written by the helper with overwrite: AWS::SSM::Parameter fails with a name conflict when the parameter already
+  # exists (left by a deleted stack or published by the populate script). nat-public-ip is written last, AWS
+  # Observability treats the network as configured only once it exists.
+  NetworkSSMParameters:
+    Type: Custom::NetworkSSMParameters
     Condition: new_vpc
     DependsOn:
-      - SSMPrivateSubnetIds
-      - SSMSecurityGroupId
-      - SSMVpcId
+      - PrivateRoute
+      - PrivateSubnetARouteTableAssociation
+      - PrivateSubnetBRouteTableAssociation
     Properties:
-      Name: !Sub
-        - "${SSMPrefix}/nat-public-ip"
-        - SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
-      Type: String
-      Description: "Static outbound IP of SumoLogic AWS Observability Lambda functions. Add this IP to Sumo Logic API allowlist."
-      Value: !If [ eip_provided, !GetAtt ElasticIPLookup.PublicIp, !Ref NatEIP ]
+      ServiceToken: !GetAtt StaticIpNetworkSetupFunction.Arn
+      VpcId: !Ref VPC
+      PrivateSubnetIds: !Join [ ",", [ !Ref PrivateSubnetA, !Ref PrivateSubnetB ] ]
+      SecurityGroupId: !GetAtt LambdaSecurityGroup.GroupId
+      NatPublicIp: !If [ eip_provided, !GetAtt ElasticIPLookup.PublicIp, !Ref NatEIP ]
+      StackId: !Ref AWS::StackId
+      SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
 
 Outputs:
   VpcId:
@@ -555,4 +522,4 @@ Outputs:
     Value: !If [ new_vpc, !GetAtt LambdaSecurityGroup.GroupId, !GetAtt VPCNetworkSetup.SecurityGroupId ]
   NatPublicIp:
     Description: "Add this IP to the Sumo Logic API allowlist before deploying AWS Observability."
-    Value: !If [ new_vpc, !GetAtt SSMNatPublicIp.Value, !GetAtt VPCNetworkSetup.NatPublicIp ]
+    Value: !If [ new_vpc, !GetAtt NetworkSSMParameters.NatPublicIp, !GetAtt VPCNetworkSetup.NatPublicIp ]
