@@ -164,7 +164,37 @@ A StackSet cannot take a different parameter value per account and region withou
 | `Section3bExistingPrivateSubnetIds` | `""` | Optional. Each subnet must route `0.0.0.0/0` to a NAT. If blank, SSM `private-subnet-ids` is used when present |
 | `Section3cExistingSecurityGroupId` | `""` | Optional, `ExistingVPC` only. Must be in the VPC and allow outbound `tcp/443`; never modified. If blank, SSM `security-group-id` is used when present, otherwise a tagged group is created |
 
-**Conditions:** `new_vpc`, `existing_vpc`, `eip_provided`, `create_eip` (NewVPC and no EIP), `lookup_eip` (NewVPC and EIP given), `use_helper` (ExistingVPC or lookup_eip).
+**Conditions** (built from `Section1aNetworkOption` and `Section1bElasticIPAllocationId`)
+
+| Condition | Logic | Meaning | Used by |
+|---|---|---|---|
+| `new_vpc` | NetworkOption = `NewVPC` | CloudFormation builds the whole network | VPC, IGW, subnets, route tables, routes, `NatGateway`, `LambdaSecurityGroup`, `NetworkSSMParameters`; the `!If` in every output |
+| `existing_vpc` | NetworkOption = `ExistingVPC` | The helper validates the VPC and creates only what is missing | `VPCNetworkSetup` |
+| `eip_provided` | ElasticIPAllocationId is not blank | Reuse an EIP that is already on the allowlist | `!If` only: `NatGateway.AllocationId` (given EIP or `NatEIP`), `NetworkSSMParameters.NatPublicIp` (`ElasticIPLookup.PublicIp` or `!Ref NatEIP`, which returns the public IP) |
+| `create_eip` | `new_vpc` and not `eip_provided` | NewVPC needs a new EIP | `NatEIP` |
+| `lookup_eip` | `new_vpc` and `eip_provided` | NewVPC with a given EIP. CloudFormation cannot read the public IP of an existing allocation ID, so the helper looks it up | `ElasticIPLookup` |
+
+`eip_provided` is not used for `ExistingVPC` resources. There the allocation ID is passed to `VPCNetworkSetup`, which also falls back to SSM `elastic-ip-allocation-id`.
+
+**What each combination deploys.** The helper Lambda (`StaticIpNetworkSetupFunction`) is always deployed, because `NewVPC` also needs it to write the SSM parameters.
+
+| Network option | EIP given | `create_eip` | `lookup_eip` | Result |
+|---|---|---|---|---|
+| `NewVPC` | No | Yes | No | Full network plus a new `NatEIP`. Helper runs `NetworkSSMParameters` |
+| `NewVPC` | Yes | No | Yes | Full network on the given EIP. Helper runs `ElasticIPLookup` and `NetworkSSMParameters` |
+| `ExistingVPC` | Either | No | No | Helper runs `VPCNetworkSetup`; it creates the NAT and EIP itself when they are missing |
+
+**Existing SSM parameters (`NewVPC`).** `AWS::SSM::Parameter` fails with "Resource name conflict" when the name already exists (left by a deleted stack, or published by the populate script), and a template cannot check that at deploy time. So `NewVPC` writes the outputs through `Custom::NetworkSSMParameters`, which uses `PutParameter(Overwrite=True)`. Before writing, it checks every parameter by its tags:
+
+| Existing parameter | Identified by | Action |
+|---|---|---|
+| Absent | `ParameterNotFound` | Create |
+| Orphan of a deleted stack | `CreatedBy=sumologic-awso`, `SumoStackId` stack is `DELETE_COMPLETE` or gone | Overwrite and re-tag with this stack |
+| Customer input (for example `vpc-id` from the populate script) | No `CreatedBy` tag | Overwrite. `NewVPC` builds its own VPC, so the old input does not apply |
+| Written by this stack | `SumoStackId` equals this stack | Overwrite (idempotent update) |
+| Owned by another live stack | `SumoStackId` stack still exists | **Fail** before writing anything, naming the stack. One network per account and region |
+
+All four are checked before any is written. An existing `nat-public-ip` is removed first and written again last, so AWSO never sees a stale IP paired with new subnets (it reports "Not configured" in between). Delete removes only parameters still tagged with this stack. After this, the populate script reports `vpc-id` as a conflict, because the stack now owns it (6.5).
 
 **NewVPC resources** (plain CloudFormation):
 - VPC with DNS support and hostnames turned on.
@@ -175,21 +205,23 @@ A StackSet cannot take a different parameter value per account and region withou
 - `PrivateSubnetA` and `PrivateSubnetB` in AZs 0 and 1, sharing a route table: `0.0.0.0/0` → NAT.
 - Every resource is tagged `Name=sumologic-awso-*` and `CreatedBy=sumologic-awso`.
 
-**Helper resources** (`use_helper`):
+**Helper resources:**
 - **`StaticIpNetworkSetupFunction`:** sumo-app-utils, `main.handler`, python3.14, timeout 900. It runs outside the VPC and only calls EC2 APIs.
 - **`StaticIpNetworkSetupRole`:**
   - `ec2:Describe*`
   - Security group create and delete (delete only when tagged), `ec2:DescribeVpcAttribute`
-  - `ssm:GetParameters`, `PutParameter`, `AddTagsToResource`, `ListTagsForResource` on the prefix path; `ssm:DeleteParameter` only when tagged
+  - `ssm:GetParameters`, `GetParameter`, `PutParameter`, `AddTagsToResource`, `ListTagsForResource` on the prefix path; `ssm:DeleteParameter` only when tagged (unchanged). An untagged `nat-public-ip` cannot be removed before the rewrite, so it is simply overwritten
+  - `cloudformation:DescribeStacks`, to tell an orphaned parameter from one owned by a live stack
   - Create actions for subnets, route tables, routes, IGW, NAT and addresses
   - `ec2:CreateTags`, only alongside those create actions
   - Delete, detach and release actions, **only when the resource has the tag `CreatedBy=sumologic-awso`**
-- **`ElasticIPLookup`** (`Custom::ElasticIPLookup`): takes an `AllocationId` and returns its `PublicIp`.
+- **`ElasticIPLookup`** (`Custom::ElasticIPLookup`, only when `lookup_eip`): takes an `AllocationId` and returns its `PublicIp`.
+- **`NetworkSSMParameters`** (`Custom::NetworkSSMParameters`, `NewVPC`): takes `VpcId`, `PrivateSubnetIds`, `SecurityGroupId`, `NatPublicIp`, `StackId` and `SSMPrefix`. Writes the four SSM outputs with overwrite (see "Existing SSM parameters" above) and returns `NatPublicIp`. Physical ID `ssmnet-<vpc-id>`. It shares the tagging and delete logic with `VPCNetworkSetup` (`NetworkSSMOutputs` mixin in `awsresource.py`).
 - **`VPCNetworkSetup`** (`Custom::VPCNetworkSetup`): takes `VpcId`, `ElasticIPAllocationId`, `PrivateSubnetIds`, `SecurityGroupId`, `StackId` and `SSMPrefix`. Returns `VpcId`, `SubnetIds`, `SecurityGroupId` and `NatPublicIp`.
 
 **`NewVPC` only (for `ExistingVPC` the helper creates or validates the group and writes the SSM outputs)**
 - **`LambdaSecurityGroup`:** no ingress rules; egress allows `tcp/443` to `0.0.0.0/0`.
-- **SSM parameters**, written under the fixed path `/sumologic/awso/network` (see 6.4 for how this namespace is shared with customer-published inputs). `NewVPC` writes them as `AWS::SSM::Parameter` resources, `nat-public-ip` last. `ExistingVPC` outputs are written by the helper, because the customer may already have published some of the same names and CloudFormation cannot adopt an existing parameter:
+- **SSM parameters**, written under the fixed path `/sumologic/awso/network` (see 6.4 for how this namespace is shared with customer-published inputs). Both options write them through the helper (`NetworkSSMParameters` for `NewVPC`, `VPCNetworkSetup` for `ExistingVPC`), `nat-public-ip` last, because CloudFormation cannot adopt a parameter that already exists:
 
 | Name | Type | Value |
 |---|---|---|
