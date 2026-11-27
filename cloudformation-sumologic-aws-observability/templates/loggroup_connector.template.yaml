@@ -142,6 +142,8 @@ Resources:
                   - logs:DescribeLogStreams
                   - logs:PutSubscriptionFilter
                   - logs:ListTagsLogGroup
+                  - logs:DescribeSubscriptionFilters
+                  - logs:DeleteSubscriptionFilter
                 Resource:
                   - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
               - Sid: InvokePolicy
@@ -174,7 +176,7 @@ Resources:
   SumoLogGroupLambdaEventRule:
     Type: AWS::Events::Rule
     Properties:
-      Description: Auto subscribe new and newly tagged CloudWatch log groups
+      Description: Auto subscribe new and newly tagged CloudWatch log groups, and unsubscribe log groups whose tag no longer matches
       Name: !Join
         - ""
         - - "sumo-log-group-"
@@ -195,6 +197,8 @@ Resources:
             - CreateLogGroup
             - TagResource
             - TagLogGroup
+            - UntagResource
+            - UntagLogGroup
       Targets:
         - Arn: !GetAtt SumoLogGroupLambdaConnector.Arn
           Id: Main
