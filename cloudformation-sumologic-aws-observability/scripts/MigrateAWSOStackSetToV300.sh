@@ -63,6 +63,7 @@ AWSO_METRIC_RULES=(
 
 # ---- Colours ----
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
+CYAN='\033[1;36m'; MAGENTA='\033[1;35m'
 
 # ---- Logging ----
 LOG_FILE="/dev/null"
@@ -71,6 +72,20 @@ _ts() { date '+%Y-%m-%d %H:%M:%S'; }
 log_info()  { echo -e "${GREEN}[INFO]${NC}  [$( _ts )] $*" | tee >( _log_to_file ); }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC}  [$( _ts )] $*" | tee >( _log_to_file ); }
 log_error() { echo -e "${RED}[ERROR]${NC} [$( _ts )] $*" | tee >( _log_to_file ); }
+# Prominent single-line banner for sub-steps (Phase R: R1..R5) and per-instance headers.
+# Usage: log_step "R1" "message"   (colour: cyan; use log_instance for the per-instance header)
+log_step() {
+    local tag="$1"; shift
+    echo -e "${CYAN}>>> [${tag}] [$( _ts )] $*${NC}" | tee >( _log_to_file )
+}
+# Highlighted skip notice: log_skip "<phase token>" "<reason>"
+log_skip() {
+    local phase="$1"; shift
+    echo -e "${YELLOW}>>> [SKIP] [$( _ts )] phase '${phase}': $*${NC}" | tee >( _log_to_file )
+}
+log_instance() {
+    echo -e "\n${MAGENTA}████ $* ████${NC}" | tee >( _log_to_file )
+}
 log_phase() {
     echo -e "\n${BLUE}════════════════════════════════════════${NC}" | tee >( _log_to_file )
     echo -e "${BLUE}  [$( _ts )] $*${NC}" | tee >( _log_to_file )
@@ -110,8 +125,13 @@ ACCOUNT_BUCKET_MAP="{}"        # {"account/region": {alb, cloudtrail, elb}} — 
 V300_BASE_PARAMS="[]"
 FER_RENAMED_COUNT=0
 SOURCES_PATCHED=0
+VERIFY_ROLE_OK=0
+VERIFY_WARNINGS=0
+VERIFY_ROLE_STALE=()
 PHASES_COMPLETED=()
 FAILED_INSTANCES=()
+INSTANCE_PROGRESS="{}"         # {"account/region": "deleted|created|done"} — select-mode rolling migration
+INSTANCE_TIMING="{}"           # {"account/region": {start, end, seconds}} — per-instance downtime
 TEMP_FILES=()
 
 # ---- Cleanup ----
@@ -618,9 +638,11 @@ PHASE_ORDER=(
     fer_cleanup
     metric_rules
     create_stackset
+    rolling_migrate
     create_instances
     verify
     patch_role_arns
+    verify_sources
 )
 
 _mark_phase_done() {
@@ -657,6 +679,10 @@ _save_state() {
     phases_json=$( printf '%s\n' "${PHASES_COMPLETED[@]:-}" | jq -R . | jq -s . )
     local failed_json
     failed_json=$( printf '%s\n' "${FAILED_INSTANCES[@]:-}" | jq -R . | jq -s . )
+    local stale_json="[]"
+    if [[ ${#VERIFY_ROLE_STALE[@]} -gt 0 ]]; then
+        stale_json=$( printf '%s\n' "${VERIFY_ROLE_STALE[@]}" | jq -R . | jq -s . )
+    fi
     jq -n \
         --arg     stackset_name     "$STACKSET_NAME" \
         --arg     new_stackset_name "$NEW_STACKSET_NAME" \
@@ -671,6 +697,11 @@ _save_state() {
         --argjson failed            "$failed_json" \
         --arg     admin_role_arn    "$ADMIN_ROLE_ARN" \
         --arg     exec_role         "$EXECUTION_ROLE_NAME" \
+        --argjson progress          "$INSTANCE_PROGRESS" \
+        --argjson timing            "$INSTANCE_TIMING" \
+        --argjson verify_stale      "$stale_json" \
+        --argjson verify_ok         "$VERIFY_ROLE_OK" \
+        --argjson verify_warn       "$VERIFY_WARNINGS" \
         '{
             stackset_name: $stackset_name,
             new_stackset_name: $new_stackset_name,
@@ -684,7 +715,10 @@ _save_state() {
             phases_completed: $phases_done,
             failed_instances: $failed,
             admin_role_arn: $admin_role_arn,
-            execution_role_name: $exec_role
+            execution_role_name: $exec_role,
+            instance_progress: $progress,
+            instance_timing: $timing,
+            verify_results: {role_ok: $verify_ok, warnings: $verify_warn, stale: $verify_stale}
         }' > "$STATE_FILE"
     log_info "State saved to ${STATE_FILE}"
 }
@@ -714,6 +748,17 @@ _load_state() {
         || { log_error "Failed to parse .$_field from state file"; exit 1; }
     _field="account_bucket_map"; ACCOUNT_BUCKET_MAP=$( echo "$s" | jq -c ".$_field // {}" ) \
         || { log_error "Failed to parse .$_field from state file"; exit 1; }
+    _field="instance_progress"; INSTANCE_PROGRESS=$( echo "$s" | jq -c ".$_field // {}" ) \
+        || { log_error "Failed to parse .$_field from state file"; exit 1; }
+    _field="instance_timing";   INSTANCE_TIMING=$(   echo "$s" | jq -c ".$_field // {}" ) \
+        || { log_error "Failed to parse .$_field from state file"; exit 1; }
+    VERIFY_ROLE_OK=$(   echo "$s" | jq -r '.verify_results.role_ok  // 0' )
+    VERIFY_WARNINGS=$(  echo "$s" | jq -r '.verify_results.warnings // 0' )
+    VERIFY_ROLE_STALE=()
+    local _stale
+    while IFS= read -r _stale; do
+        [[ -n "$_stale" ]] && VERIFY_ROLE_STALE+=("$_stale")
+    done < <( echo "$s" | jq -r '.verify_results.stale[]? // empty' )
 
     # Command-line flags (-r, -n, --admin-role-arn, --execution-role) take precedence;
     # only load from state when the flag was not explicitly provided.
@@ -890,7 +935,7 @@ phase_enumerate() {
     log_phase "Phase 2: Enumerate Stack Instances"
 
     if _phase_done "enumerate"; then
-        log_info "Already completed — skipping."
+        log_skip "enumerate" "already completed in a previous run (state file) — not re-running"
         return 0
     fi
 
@@ -1022,7 +1067,7 @@ phase_map_params() {
     log_phase "Phase 3: Map Parameters v${AWSO_VERSION:-unknown} → v3.0.0"
 
     if _phase_done "map_params"; then
-        log_info "Already completed — skipping."
+        log_skip "map_params" "already completed in a previous run (state file) — not re-running"
         return 0
     fi
 
@@ -1086,7 +1131,7 @@ phase_confirm() {
     log_phase "Phase 4: Confirm"
 
     if _phase_done "confirm"; then
-        log_info "Already confirmed — skipping."
+        log_skip "confirm" "already confirmed in a previous run — not asking again"
         return 0
     fi
 
@@ -1156,7 +1201,7 @@ phase_update_rod() {
     log_phase "Phase 5: Set RemoveOnDeleteStack=false on instances"
 
     if _phase_done "update_rod"; then
-        log_info "Already completed — skipping."
+        log_skip "update_rod" "already completed in a previous run (state file) — not re-running"
         return 0
     fi
 
@@ -1468,7 +1513,7 @@ phase_delete_instances() {
     log_phase "Phase 6: Delete Stack Instances"
 
     if _phase_done "delete_instances"; then
-        log_info "Already completed — skipping."
+        log_skip "delete_instances" "already completed in a previous run (state file) — not re-running"
         return 0
     fi
 
@@ -1530,12 +1575,12 @@ phase_fer_cleanup() {
     log_phase "Phase 8: FER Cleanup"
 
     if _phase_done "fer_cleanup"; then
-        log_info "Already completed — skipping."
+        log_skip "fer_cleanup" "already completed in a previous run (state file) — not re-running"
         return 0
     fi
 
     if [[ "$INSTALL_APPS" != "Yes" ]]; then
-        log_info "Apps not enabled (--install-apps ${INSTALL_APPS}) — v3.0.0 will not create FERs; skipping FER cleanup."
+        log_skip "fer_cleanup" "--install-apps ${INSTALL_APPS}: v3.0.0 will not create FERs, so no cleanup needed"
         _mark_phase_done "fer_cleanup"
         return 0
     fi
@@ -1617,12 +1662,12 @@ phase_metric_rules_cleanup() {
     log_phase "Phase 9: Metric Rules Cleanup"
 
     if _phase_done "metric_rules"; then
-        log_info "Already completed — skipping."
+        log_skip "metric_rules" "already completed in a previous run (state file) — not re-running"
         return 0
     fi
 
     if [[ "$INSTALL_APPS" != "Yes" ]]; then
-        log_info "Apps not enabled (--install-apps ${INSTALL_APPS}) — v3.0.0 will not create Metric Rules; skipping Metric Rules cleanup."
+        log_skip "metric_rules" "--install-apps ${INSTALL_APPS}: v3.0.0 will not create Metric Rules, so no cleanup needed"
         _mark_phase_done "metric_rules"
         return 0
     fi
@@ -1659,7 +1704,7 @@ phase_create_stackset() {
     fi
 
     if _phase_done "create_stackset"; then
-        log_info "Already completed — skipping."
+        log_skip "create_stackset" "already completed in a previous run (state file) — not re-running"
         return 0
     fi
 
@@ -1731,71 +1776,80 @@ phase_create_stackset() {
 # ============================================================
 # Phase 11 — Create Stack Instances (one per account)
 # ============================================================
+# Create a single (account, region) instance in the target StackSet with its
+# alias and per-region bucket overrides. Returns 1 if the operation fails.
+_create_instance() {
+    local account="$1" region="$2"
+    local target_stackset="$STACKSET_NAME"
+    [[ -n "$NEW_STACKSET_NAME" ]] && target_stackset="$NEW_STACKSET_NAME"
+
+    local key="${account}/${region}" alias
+    alias=$( echo "$ACCOUNT_ALIAS_MAP" | jq -r --arg a "$account" '.[$a]' )
+
+    local bucket_alb bucket_ct bucket_elb
+    bucket_alb=$( echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].alb        // ""' )
+    bucket_ct=$(  echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].cloudtrail // ""' )
+    bucket_elb=$( echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].elb        // ""' )
+
+    # Only set bucket overrides when the source type is enabled — skip for disabled types.
+    local alb_enabled ct_enabled elb_enabled
+    alb_enabled=$( echo "$V300_BASE_PARAMS" | jq -r '(map(select(.ParameterKey == "Section5bALBCreateLogSource"))          | .[0].ParameterValue // "Yes")' )
+    ct_enabled=$(  echo "$V300_BASE_PARAMS" | jq -r '(map(select(.ParameterKey == "Section6aCreateCloudTrailLogSource"))   | .[0].ParameterValue // "Yes")' )
+    elb_enabled=$( echo "$V300_BASE_PARAMS" | jq -r '(map(select(.ParameterKey == "Section8bELBCreateLogSource"))          | .[0].ParameterValue // "Yes")' )
+
+    local param_overrides=(
+        "ParameterKey=Section2aAccountAlias,ParameterValue=${alias}"
+    )
+    [[ -n "$bucket_alb" && "$alb_enabled" == "Yes" ]] && \
+        param_overrides+=( "ParameterKey=Section5dALBS3LogsBucketName,ParameterValue=${bucket_alb}" )
+    [[ -n "$bucket_ct"  && "$ct_enabled"  == "Yes" ]] && \
+        param_overrides+=( "ParameterKey=Section6cCloudTrailLogsBucketName,ParameterValue=${bucket_ct}" )
+    [[ -n "$bucket_elb" && "$elb_enabled" == "Yes" ]] && \
+        param_overrides+=( "ParameterKey=Section8dELBS3LogsBucketName,ParameterValue=${bucket_elb}" )
+
+    log_info "Creating instance in '${target_stackset}': account ${account}, region ${region} (alias: ${alias})"
+    log_info "  Bucket overrides — ALB: ${bucket_alb:-<empty>}, CloudTrail: ${bucket_ct:-<empty>}, ELB: ${bucket_elb:-<empty>}"
+
+    local op_id
+    op_id=$( aws_cmd cloudformation create-stack-instances \
+        --stack-set-name "$target_stackset" \
+        --accounts "$account" \
+        --regions  "$region" \
+        --parameter-overrides "${param_overrides[@]}" \
+        --operation-preferences \
+            "MaxConcurrentCount=1,FailureToleranceCount=${FAILURE_TOLERANCE}" \
+        --region "$HOME_REGION" \
+        --output json \
+        | jq -r '.OperationId' )
+
+    log_info "  create-stack-instances operation: ${op_id}"
+    local result
+    result=$( wait_for_stackset_operation "$target_stackset" "$op_id" "$CREATE_INSTANCES_TIMEOUT" ) || true
+    if [[ "$result" != "SUCCEEDED" ]]; then
+        log_error "create-stack-instances failed for ${account}/${region}: ${result}"
+        return 1
+    fi
+    return 0
+}
+
 phase_create_instances() {
     log_phase "Phase 11: Create Stack Instances"
 
     if _phase_done "create_instances"; then
-        log_info "Already completed — skipping."
+        log_skip "create_instances" "already completed in a previous run (state file) — not re-running"
         return 0
     fi
 
-    local target_stackset="$STACKSET_NAME"
-    [[ -n "$NEW_STACKSET_NAME" ]] && target_stackset="$NEW_STACKSET_NAME"
-
     # One create-stack-instances call per (account, region) — each region may have
     # different bucket names so parameter overrides cannot be shared across regions.
-    while IFS= read -r inst; do
-        local account region alias key
-        account=$( echo "$inst" | jq -r '.account' )
-        region=$(  echo "$inst" | jq -r '.region' )
-        key="${account}/${region}"
-        alias=$( echo "$ACCOUNT_ALIAS_MAP" | jq -r --arg a "$account" '.[$a]' )
-
-        local bucket_alb bucket_ct bucket_elb
-        bucket_alb=$( echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].alb        // ""' )
-        bucket_ct=$(  echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].cloudtrail // ""' )
-        bucket_elb=$( echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].elb        // ""' )
-
-        # Only set bucket overrides when the source type is enabled — skip for disabled types.
-        local alb_enabled ct_enabled elb_enabled
-        alb_enabled=$( echo "$V300_BASE_PARAMS" | jq -r '(map(select(.ParameterKey == "Section5bALBCreateLogSource"))          | .[0].ParameterValue // "Yes")' )
-        ct_enabled=$(  echo "$V300_BASE_PARAMS" | jq -r '(map(select(.ParameterKey == "Section6aCreateCloudTrailLogSource"))   | .[0].ParameterValue // "Yes")' )
-        elb_enabled=$( echo "$V300_BASE_PARAMS" | jq -r '(map(select(.ParameterKey == "Section8bELBCreateLogSource"))          | .[0].ParameterValue // "Yes")' )
-
-        local param_overrides=(
-            "ParameterKey=Section2aAccountAlias,ParameterValue=${alias}"
-        )
-        [[ -n "$bucket_alb" && "$alb_enabled" == "Yes" ]] && \
-            param_overrides+=( "ParameterKey=Section5dALBS3LogsBucketName,ParameterValue=${bucket_alb}" )
-        [[ -n "$bucket_ct"  && "$ct_enabled"  == "Yes" ]] && \
-            param_overrides+=( "ParameterKey=Section6cCloudTrailLogsBucketName,ParameterValue=${bucket_ct}" )
-        [[ -n "$bucket_elb" && "$elb_enabled" == "Yes" ]] && \
-            param_overrides+=( "ParameterKey=Section8dELBS3LogsBucketName,ParameterValue=${bucket_elb}" )
-
-        log_info "Creating instance in '${target_stackset}': account ${account}, region ${region} (alias: ${alias})"
-        log_info "  Bucket overrides — ALB: ${bucket_alb:-<empty>}, CloudTrail: ${bucket_ct:-<empty>}, ELB: ${bucket_elb:-<empty>}"
-
-        local op_id
-        op_id=$( aws_cmd cloudformation create-stack-instances \
-            --stack-set-name "$target_stackset" \
-            --accounts "$account" \
-            --regions  "$region" \
-            --parameter-overrides "${param_overrides[@]}" \
-            --operation-preferences \
-                "MaxConcurrentCount=1,FailureToleranceCount=${FAILURE_TOLERANCE}" \
-            --region "$HOME_REGION" \
-            --output json \
-            | jq -r '.OperationId' )
-
-        log_info "  create-stack-instances operation: ${op_id}"
-        local result
-        result=$( wait_for_stackset_operation "$target_stackset" "$op_id" "$CREATE_INSTANCES_TIMEOUT" ) || true
-        if [[ "$result" != "SUCCEEDED" ]]; then
-            log_error "create-stack-instances failed for ${account}/${region}: ${result}"
+    local account region
+    while IFS=$'\t' read -r account region; do
+        [[ -z "$account" ]] && continue
+        if ! _create_instance "$account" "$region"; then
             FAILED_INSTANCES+=("${account}/${region}")
             _save_state
         fi
-    done < <( echo "$INSTANCES_JSON" | jq -c '.[]' )
+    done < <( echo "$INSTANCES_JSON" | jq -r '.[] | [.account, .region] | @tsv' )
 
     if [[ ${#FAILED_INSTANCES[@]} -gt 0 ]]; then
         log_error "The following accounts failed to create instances: ${FAILED_INSTANCES[*]}"
@@ -1807,13 +1861,187 @@ phase_create_instances() {
 }
 
 # ============================================================
+# Phase R — Rolling Migrate (select mode)
+# Migrates one (account, region) at a time: delete v2 instance -> create v3
+# instance -> patch role ARNs. Downtime per instance is one migration, not the
+# whole run. Select mode writes v3 into a separate StackSet, so the old
+# StackSet's template is never changed and unmigrated instances keep running.
+# ============================================================
+
+_set_progress() {
+    local key="$1" val="$2"
+    INSTANCE_PROGRESS=$( echo "$INSTANCE_PROGRESS" | jq -c --arg k "$key" --arg v "$val" '.[$k] = $v' )
+    _save_state
+}
+
+# Wait for any RUNNING operation on a StackSet (e.g. one left over from a killed run).
+_wait_for_running_ops() {
+    local stackset="$1"
+    local running_ids
+    running_ids=$( aws_cmd cloudformation list-stack-set-operations \
+        --stack-set-name "$stackset" \
+        --region "$HOME_REGION" \
+        --output json 2>/dev/null \
+        | jq -r '.Summaries[]? | select(.Status == "RUNNING") | .OperationId' ) || true
+    local op
+    for op in $running_ids; do
+        log_warn "  StackSet '${stackset}' has a RUNNING operation ${op} — waiting for it."
+        wait_for_stackset_operation "$stackset" "$op" "$CREATE_INSTANCES_TIMEOUT" > /dev/null || true
+    done
+}
+
+# Delete exactly one (account, region) instance from the old StackSet.
+# Returns 1 if the delete (and automatic cleanup) did not complete.
+_delete_instance() {
+    local account="$1" region="$2"
+
+    _wait_for_running_ops "$STACKSET_NAME"
+
+    if ! aws_cmd cloudformation describe-stack-instance \
+            --stack-set-name "$STACKSET_NAME" \
+            --stack-instance-account "$account" \
+            --stack-instance-region  "$region" \
+            --region "$HOME_REGION" \
+            --output json > /dev/null 2>&1; then
+        log_info "  ${account}/${region} is no longer in '${STACKSET_NAME}' — already deleted."
+        return 0
+    fi
+
+    local op_id
+    op_id=$( aws_cmd cloudformation delete-stack-instances \
+        --stack-set-name "$STACKSET_NAME" \
+        --accounts "$account" \
+        --regions  "$region" \
+        --no-retain-stacks \
+        --operation-preferences \
+            "MaxConcurrentCount=1,FailureToleranceCount=${FAILURE_TOLERANCE}" \
+        --region "$HOME_REGION" \
+        --output json \
+        | jq -r '.OperationId' )
+
+    log_info "  delete-stack-instances operation: ${op_id}"
+    local result
+    result=$( wait_for_stackset_operation "$STACKSET_NAME" "$op_id" "$DELETE_INSTANCES_TIMEOUT" ) || true
+    if [[ "$result" != "SUCCEEDED" ]]; then
+        log_warn "  delete ended with status: ${result} — attempting automatic cleanup."
+        _cleanup_failed_delete_instances "$op_id"
+    fi
+
+    # Confirm the instance is really gone before recreating it.
+    if aws_cmd cloudformation describe-stack-instance \
+            --stack-set-name "$STACKSET_NAME" \
+            --stack-instance-account "$account" \
+            --stack-instance-region  "$region" \
+            --region "$HOME_REGION" \
+            --output json > /dev/null 2>&1; then
+        log_error "  ${account}/${region} is still in '${STACKSET_NAME}' after delete."
+        return 1
+    fi
+    return 0
+}
+
+phase_rolling_migrate() {
+    log_phase "Phase R: Rolling Migrate (one instance at a time)"
+
+    if _phase_done "rolling_migrate"; then
+        log_skip "rolling_migrate" "already completed in a previous run (state file) — not re-running"
+        return 0
+    fi
+
+    local target_stackset="${NEW_STACKSET_NAME:-$STACKSET_NAME}"
+    local total idx=0
+    total=$( echo "$INSTANCES_JSON" | jq 'length' )
+
+    local account region
+    while IFS=$'\t' read -r account region; do
+        [[ -z "$account" ]] && continue
+        idx=$(( idx + 1 ))
+        local key="${account}/${region}" progress
+        progress=$( echo "$INSTANCE_PROGRESS" | jq -r --arg k "$key" '.[$k] // ""' )
+
+        if [[ "$progress" == "done" ]]; then
+            log_skip "rolling_migrate" "[${idx}/${total}] ${key} already migrated (instance_progress=done)"
+            continue
+        fi
+
+        log_instance "INSTANCE ${idx}/${total}: ${key} — START"
+
+        # Keep the original start time if resuming a half-migrated instance.
+        local start_ts
+        start_ts=$( echo "$INSTANCE_TIMING" | jq -r --arg k "$key" '.[$k].start // ""' )
+        [[ -z "$start_ts" ]] && start_ts=$( date +%s )
+        INSTANCE_TIMING=$( echo "$INSTANCE_TIMING" | jq -c --arg k "$key" --argjson s "$start_ts" '.[$k].start = $s' )
+
+        # R1 — delete the v2 instance
+        if [[ "$progress" != "deleted" && "$progress" != "created" ]]; then
+            log_step "R1" "${key}: DELETE v2 instance from '${STACKSET_NAME}' (downtime starts)"
+            if ! _delete_instance "$account" "$region"; then
+                FAILED_INSTANCES+=("$key"); _save_state
+                log_error "Delete failed for ${key}. Instances not yet reached are untouched."
+                log_error "Fix the issue and resume with --resume --state-file ${STATE_FILE}"
+                exit 1
+            fi
+            _set_progress "$key" "deleted"
+            log_step "R1" "${key}: DONE — v2 instance deleted"
+        fi
+
+        # R2 — create the v3 instance
+        if [[ "$progress" != "created" ]]; then
+            log_step "R2" "${key}: CREATE v3 instance in '${target_stackset}'"
+            _wait_for_running_ops "$target_stackset"
+            local existing_status
+            existing_status=$( aws_cmd cloudformation describe-stack-instance \
+                --stack-set-name "$target_stackset" \
+                --stack-instance-account "$account" \
+                --stack-instance-region  "$region" \
+                --region "$HOME_REGION" \
+                --output json 2>/dev/null \
+                | jq -r '.StackInstance.Status // ""' ) || true
+            if [[ "$existing_status" == "CURRENT" ]]; then
+                log_info "  v3 instance already CURRENT — skipping create."
+            elif [[ -n "$existing_status" ]]; then
+                FAILED_INSTANCES+=("$key"); _save_state
+                log_error "v3 instance for ${key} exists with status ${existing_status}. Fix it manually, then resume."
+                exit 1
+            elif ! _create_instance "$account" "$region"; then
+                FAILED_INSTANCES+=("$key"); _save_state
+                log_error "Create failed for ${key}. Fix the issue and resume with --resume --state-file ${STATE_FILE}"
+                exit 1
+            fi
+            _set_progress "$key" "created"
+            log_step "R2" "${key}: DONE — v3 instance created"
+        fi
+
+        # R3 — patch source role ARNs
+        log_step "R3" "${key}: PATCH Sumo source role ARNs"
+        _patch_roles_instance "$account" "$region"
+        log_step "R3" "${key}: DONE — source role ARNs patched (downtime ends)"
+
+        # Stop the downtime clock here: R4 verification runs after collection has resumed.
+        local end_ts
+        end_ts=$( date +%s )
+
+        log_step "R4" "${key}: VERIFY role ARNs, source health, S3 wiring and CloudTrail"
+        _verify_instance "$account" "$region"
+
+        INSTANCE_TIMING=$( echo "$INSTANCE_TIMING" | jq -c --arg k "$key" --argjson e "$end_ts" \
+            '.[$k].end = $e | .[$k].seconds = ($e - .[$k].start)' )
+        _set_progress "$key" "done"
+        log_step "R5" "${key}: SAVED progress=done, downtime $(( (end_ts - start_ts) / 60 ))m $(( (end_ts - start_ts) % 60 ))s"
+        log_instance "INSTANCE ${idx}/${total}: ${key} — COMPLETE"
+    done < <( echo "$INSTANCES_JSON" | jq -r '.[] | [.account, .region] | @tsv' )
+
+    _mark_phase_done "rolling_migrate"
+}
+
+# ============================================================
 # Phase 12 — Verify
 # ============================================================
 phase_verify() {
     log_phase "Phase 12: Verify All Instances"
 
     if _phase_done "verify"; then
-        log_info "Already completed — skipping."
+        log_skip "verify" "already completed in a previous run (state file) — not re-running"
         return 0
     fi
 
@@ -1852,214 +2080,435 @@ phase_verify() {
 }
 
 # ============================================================
-# Phase 13 — Patch Source Role ARNs (per account/region)
 # ============================================================
+# Phase 13 — Patch Source Role ARNs
+# ============================================================
+
+# Patch Sumo source roleARNs for a single (account, region) instance.
+# Assumes the execution role itself so credentials are always fresh, even
+# when called late in a long rolling migration (sessions last 1 hour).
+# Resolve everything needed to inspect one (account, region) instance: member-account
+# credentials, stack IDs, new v3 role ARN, Sumo collector ID and enabled source types.
+# Sets CTX_* globals. Returns 1 (after logging a warning) if anything is missing.
+_resolve_instance_ctx() {
+    local account="$1" region="$2"
+
+    local exec_role_arn="arn:aws:iam::${account}:role/${EXECUTION_ROLE_NAME}"
+    local creds
+    creds=$( aws_cmd sts assume-role \
+        --role-arn "$exec_role_arn" \
+        --role-session-name "awso-patch-roles" \
+        --output json 2>/dev/null ) || {
+        log_warn "  Cannot assume ${exec_role_arn} — skipping ${account}/${region}."
+        return 1
+    }
+
+    local AKI SAK ST
+    AKI=$( echo "$creds" | jq -r '.Credentials.AccessKeyId' )
+    SAK=$( echo "$creds" | jq -r '.Credentials.SecretAccessKey' )
+    ST=$(  echo "$creds" | jq -r '.Credentials.SessionToken' )
+
+    local target_stackset="$STACKSET_NAME"
+    [[ -n "$NEW_STACKSET_NAME" ]] && target_stackset="$NEW_STACKSET_NAME"
+    
+    # Resolve the CloudFormation stack ARN for this instance.
+    # describe-stack-instance targets a single instance directly and always
+    # returns the StackId when the stack exists (more reliable than list-stack-instances
+    # filters, which can return an empty StackId mid-update).
+    local stack_name
+    stack_name=$( aws_cmd cloudformation describe-stack-instance \
+        --stack-set-name          "$target_stackset" \
+        --stack-instance-account  "$account" \
+        --stack-instance-region   "$region" \
+        --region "$HOME_REGION" \
+        --output json 2>/dev/null \
+        | jq -r '.StackInstance.StackId // ""' )
+
+    [[ -z "$stack_name" ]] && { log_warn "    No stack found for ${account}/${region} — skipping."; return 1; }
+
+    # Find CreateCommonResources nested stack
+    local nested_stack_id
+    nested_stack_id=$( AWS_ACCESS_KEY_ID="$AKI" AWS_SECRET_ACCESS_KEY="$SAK" AWS_SESSION_TOKEN="$ST" \
+        aws cloudformation list-stack-resources \
+        --stack-name "$stack_name" \
+        --region "$region" \
+        --output json 2>/dev/null \
+        | jq -r '
+            .StackResourceSummaries[]
+            | select(.LogicalResourceId == "CreateCommonResources")
+            | .PhysicalResourceId' )
+
+    [[ -z "$nested_stack_id" || "$nested_stack_id" == "null" ]] && {
+        log_warn "    CreateCommonResources not found in ${account}/${region} — skipping."
+        return 1
+    }
+
+    # Get new IAM role ARN from nested stack
+    local role_name
+    role_name=$( AWS_ACCESS_KEY_ID="$AKI" AWS_SECRET_ACCESS_KEY="$SAK" AWS_SESSION_TOKEN="$ST" \
+        aws cloudformation describe-stack-resource \
+        --stack-name "$nested_stack_id" \
+        --logical-resource-id SumoLogicSourceRole \
+        --region "$region" \
+        --output json 2>/dev/null \
+        | jq -r '.StackResourceDetail.PhysicalResourceId // ""' )
+
+    [[ -z "$role_name" || "$role_name" == "null" ]] && {
+        log_warn "    SumoLogicSourceRole not found in ${account}/${region} — skipping."
+        return 1
+    }
+
+    local new_role_arn="arn:aws:iam::${account}:role/${role_name}"
+    log_info "    New role ARN: ${new_role_arn}"
+
+    # Find the Sumo collector for this account
+    local alias
+    alias=$( echo "$ACCOUNT_ALIAS_MAP" | jq -r --arg a "$account" '.[$a]' )
+    local expected_collector="aws-observability-${alias}-${account}"
+    local collector_id
+    collector_id=$( sumo_get "/api/v1/collectors?name=${expected_collector}" \
+        | jq -r '.collectors[] | select(.name == "'"$expected_collector"'") | .id' 2>/dev/null | head -1 )
+
+    if [[ -z "$collector_id" ]]; then
+        # Fallback: must match BOTH startswith("aws-observability") AND endswith("-{account}")
+        local _offset=0
+        while true; do
+            local _page
+            _page=$( sumo_get "/api/v1/collectors?limit=1000&offset=${_offset}" )
+            collector_id=$( echo "$_page" | jq -r --arg acct "$account" \
+                '[.collectors[] | select(
+                    (.name | startswith("aws-observability")) and
+                    (.name | endswith("-" + $acct))
+                )] | .[0].id // ""' )
+            [[ -n "$collector_id" ]] && break
+            local _returned
+            _returned=$( echo "$_page" | jq '.collectors | length' )
+            [[ "$_returned" -lt 1000 ]] && break
+            _offset=$(( _offset + 1000 ))
+        done
+    fi
+
+    if [[ -z "$collector_id" ]]; then
+        log_warn "    aws-observability collector not found for account ${account} — skipping."
+        return 1
+    fi
+    log_info "    Collector ID: ${collector_id}"
+
+    # Read stack parameters to determine which source types are enabled.
+    # Skip patching sources for disabled types — they are orphaned from v2.x and
+    # their underlying AWS resources may no longer exist, causing HTTP 400 on PUT.
+    local stack_params
+    stack_params=$( AWS_ACCESS_KEY_ID="$AKI" AWS_SECRET_ACCESS_KEY="$SAK" AWS_SESSION_TOKEN="$ST" \
+        aws cloudformation describe-stacks \
+        --stack-name "$stack_name" \
+        --region "$region" \
+        --output json 2>/dev/null \
+        | jq '.Stacks[0].Parameters // []' )
+
+    local alb_e ct_e elb_e
+    alb_e=$( echo "$stack_params" | jq -r '(map(select(.ParameterKey == "Section5bALBCreateLogSource"))          | .[0].ParameterValue // "Yes")' )
+    ct_e=$(  echo "$stack_params" | jq -r '(map(select(.ParameterKey == "Section6aCreateCloudTrailLogSource"))   | .[0].ParameterValue // "Yes")' )
+    elb_e=$( echo "$stack_params" | jq -r '(map(select(.ParameterKey == "Section8bELBCreateLogSource"))          | .[0].ParameterValue // "Yes")' )
+    log_info "    Source types enabled — ALB: ${alb_e}, CloudTrail: ${ct_e}, CLB: ${elb_e}"
+
+    CTX_AKI="$AKI"; CTX_SAK="$SAK"; CTX_ST="$ST"
+    CTX_STACK="$stack_name"; CTX_NESTED="$nested_stack_id"
+    CTX_ROLE_ARN="$new_role_arn"; CTX_COLLECTOR_ID="$collector_id"
+    CTX_ALB_E="$alb_e"; CTX_CT_E="$ct_e"; CTX_ELB_E="$elb_e"
+    return 0
+}
+
+# ============================================================
+# Post-migration verification (per account/region)
+# All helpers run with the member-account credentials in CTX_AKI/SAK/ST and
+# only warn — a failed check never aborts the migration.
+# ============================================================
+
+# Run an aws CLI call in the member account using the CTX_* credentials.
+_aws_member() {
+    AWS_ACCESS_KEY_ID="$CTX_AKI" AWS_SECRET_ACCESS_KEY="$CTX_SAK" AWS_SESSION_TOKEN="$CTX_ST" aws "$@"
+}
+
+_verify_warn() { VERIFY_WARNINGS=$(( VERIFY_WARNINGS + 1 )); log_warn "[VERIFY] $*"; }
+
+# Bucket policy must allow cloudtrail.amazonaws.com and delivery.logs.amazonaws.com.
+_verify_bucket_policy() {
+    local label="$1" bucket="$2" region="$3"
+    [[ -z "$bucket" ]] && return 0
+    local policy
+    policy=$( _aws_member s3api get-bucket-policy --bucket "$bucket" --region "$region" \
+        --output text --query Policy 2>&1 ) || {
+        _verify_warn "    ${label} (${bucket}): no bucket policy found — log delivery may be blocked."
+        return 0
+    }
+    local missing="" svc
+    for svc in cloudtrail.amazonaws.com delivery.logs.amazonaws.com; do
+        echo "$policy" | jq -e --arg s "$svc" \
+            '[.Statement[]? | .Principal.Service? | arrays, strings] | flatten | any(. == $s)' \
+            >/dev/null 2>&1 || missing="${missing} ${svc}"
+    done
+    if [[ -z "$missing" ]]; then
+        log_info "[VERIFY]     ${label} (${bucket}): policy OK ✓"
+    else
+        _verify_warn "    ${label} (${bucket}): policy missing principals:${missing}"
+    fi
+}
+
+# Bucket must have an s3:ObjectCreated SNS notification whose topic still exists.
+_verify_bucket_notification() {
+    local label="$1" bucket="$2" region="$3"
+    [[ -z "$bucket" ]] && return 0
+    local notif_json
+    notif_json=$( _aws_member s3api get-bucket-notification-configuration \
+        --bucket "$bucket" --region "$region" --output json 2>&1 ) || {
+        _verify_warn "    ${label} (${bucket}): could not retrieve notification config."
+        return 0
+    }
+    local topic_arns
+    topic_arns=$( echo "$notif_json" | jq -r '
+        .TopicConfigurations[]? | select(.Events[]? | startswith("s3:ObjectCreated")) | .TopicArn' 2>/dev/null ) || true
+    if [[ -z "$topic_arns" ]]; then
+        _verify_warn "    ${label} (${bucket}): no s3:ObjectCreated SNS notification — new log files will not trigger ingestion."
+        return 0
+    fi
+    local topic_arn sns_check
+    while IFS= read -r topic_arn; do
+        sns_check=$( _aws_member sns get-topic-attributes --topic-arn "$topic_arn" \
+            --region "$region" --output json 2>&1 ) || true
+        if echo "$sns_check" | grep -q "NotFound\|does not exist\|InvalidParameter\|AuthorizationError"; then
+            _verify_warn "    ${label} (${bucket}): SNS topic '${topic_arn}' does not exist (likely the deleted v2.x topic)."
+        else
+            log_info "[VERIFY]     ${label} (${bucket}): SNS notification OK → ${topic_arn} ✓"
+        fi
+    done <<< "$topic_arns"
+}
+
+# At least one trail must be writing to the CloudTrail bucket and be logging.
+_verify_cloudtrail() {
+    local bucket="$1" region="$2"
+    [[ -z "$bucket" ]] && return 0
+    local trails_json
+    trails_json=$( _aws_member cloudtrail describe-trails --region "$region" --output json 2>/dev/null ) \
+        || trails_json='{"trailList":[]}'
+    local matching
+    matching=$( echo "$trails_json" | jq -c --arg b "$bucket" '[.trailList[] | select(.S3BucketName == $b)]' )
+    if [[ "$(echo "$matching" | jq 'length')" -eq 0 ]]; then
+        _verify_warn "    No CloudTrail trail writes to '${bucket}' — the CloudTrail source will receive no data."
+        return 0
+    fi
+    local trail trail_name trail_home logging
+    while IFS= read -r trail; do
+        trail_name=$( echo "$trail" | jq -r '.Name' )
+        trail_home=$( echo "$trail" | jq -r '.HomeRegion' )
+        logging=$( _aws_member cloudtrail get-trail-status --name "$trail_name" \
+            --region "$trail_home" --output json 2>/dev/null | jq -r '.IsLogging // false' ) || logging=false
+        if [[ "$logging" == "true" ]]; then
+            log_info "[VERIFY]     Trail '${trail_name}' (home: ${trail_home}): IsLogging=true ✓"
+        else
+            _verify_warn "    Trail '${trail_name}' (home: ${trail_home}): IsLogging=false"
+        fi
+    done < <( echo "$matching" | jq -c '.[]' )
+}
+
+# Verify one migrated (account, region): stack health, role ARNs, source health,
+# bucket policy/notification and CloudTrail. Updates the VERIFY_* counters.
+_verify_instance() {
+    local account="$1" region="$2" key="${1}/${2}"
+    log_step "VERIFY" "${key}: checking stack, Sumo sources and S3/CloudTrail wiring"
+
+    if ! _resolve_instance_ctx "$account" "$region"; then
+        _verify_warn "  ${key}: could not resolve stack/role/collector — skipped."
+        VERIFY_ROLE_STALE+=("${key}:<unresolved>")
+        return 0
+    fi
+
+    # V1 — all stack resources complete
+    local not_complete
+    not_complete=$( _aws_member cloudformation list-stack-resources \
+        --stack-name "$CTX_STACK" --region "$region" --output json 2>/dev/null \
+        | jq -r '.StackResourceSummaries[]?
+            | select(.ResourceStatus != "CREATE_COMPLETE" and .ResourceStatus != "UPDATE_COMPLETE")
+            | "      \(.LogicalResourceId): \(.ResourceStatus)"' ) || true
+    if [[ -n "$not_complete" ]]; then
+        _verify_warn "  ${key}: resources not complete:"
+        echo "$not_complete" | tee >( _log_to_file )
+    else
+        log_info "[VERIFY]   ${key}: all stack resources complete ✓"
+    fi
+
+    # V2/V3 — role ARN and liveness, from a fresh read of the in-region sources
+    local sources_json
+    sources_json=$( sumo_get "/api/v1/collectors/${CTX_COLLECTOR_ID}/sources" )
+
+    local checked stale
+    checked=$( echo "$sources_json" | jq -r \
+        --arg region "$region" --arg alb_e "$CTX_ALB_E" --arg ct_e "$CTX_CT_E" --arg elb_e "$CTX_ELB_E" '
+        [.sources[]
+         | select((.name | contains($region)) and .thirdPartyRef.resources != null)
+         | select( ((.name | startswith("alb-logs"))        | not) or ($alb_e == "Yes") )
+         | select( ((.name | startswith("cloudtrail-logs")) | not) or ($ct_e  == "Yes") )
+         | select( ((.name | startswith("classic-lb-logs")) | not) or ($elb_e == "Yes") )] | length' )
+    stale=$( echo "$sources_json" | jq -r \
+        --arg region "$region" --arg new_arn "$CTX_ROLE_ARN" \
+        --arg alb_e "$CTX_ALB_E" --arg ct_e "$CTX_CT_E" --arg elb_e "$CTX_ELB_E" '
+        .sources[]
+        | select((.name | contains($region)) and .thirdPartyRef.resources != null)
+        | select( ((.name | startswith("alb-logs"))        | not) or ($alb_e == "Yes") )
+        | select( ((.name | startswith("cloudtrail-logs")) | not) or ($ct_e  == "Yes") )
+        | select( ((.name | startswith("classic-lb-logs")) | not) or ($elb_e == "Yes") )
+        | select([.thirdPartyRef.resources[].authentication.roleARN? // ""] | any(. != $new_arn))
+        | "\(.name) (\([.thirdPartyRef.resources[].authentication.roleARN? // ""] | unique | join(",")))"' )
+
+    if [[ -z "$stale" ]]; then
+        VERIFY_ROLE_OK=$(( VERIFY_ROLE_OK + 1 ))
+        log_info "[VERIFY]   ${key}: Role ARN — ${checked}/${checked} source(s) use ${CTX_ROLE_ARN} ✓"
+    else
+        local line
+        while IFS= read -r line; do
+            VERIFY_ROLE_STALE+=("${key}  ${line}")
+            _verify_warn "  ${key}: Role ARN stale — ${line} (expected ${CTX_ROLE_ARN})"
+        done <<< "$stale"
+    fi
+
+    local total alive
+    total=$( echo "$sources_json" | jq --arg r "$region" '[.sources[] | select(.name | contains($r))] | length' )
+    alive=$( echo "$sources_json" | jq --arg r "$region" '[.sources[] | select((.name | contains($r)) and .alive == true)] | length' )
+    if [[ "$total" -gt 0 && "$alive" -eq "$total" ]]; then
+        log_info "[VERIFY]   ${key}: Sources alive ${alive}/${total} ✓"
+    else
+        _verify_warn "  ${key}: Sources alive ${alive}/${total} — some may still be initialising."
+    fi
+
+    # V4–V6 — S3 wiring, using the per-region buckets captured in Phase 2
+    local bucket_alb bucket_ct bucket_elb
+    bucket_alb=$( echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].alb        // ""' )
+    bucket_ct=$(  echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].cloudtrail // ""' )
+    bucket_elb=$( echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].elb        // ""' )
+    _verify_bucket_policy       "CloudTrail bucket" "$bucket_ct"  "$region"
+    _verify_bucket_policy       "ALB bucket"        "$bucket_alb" "$region"
+    _verify_bucket_policy       "ELB bucket"        "$bucket_elb" "$region"
+    _verify_bucket_notification "CloudTrail bucket" "$bucket_ct"  "$region"
+    _verify_bucket_notification "ALB bucket"        "$bucket_alb" "$region"
+    _verify_bucket_notification "ELB bucket"        "$bucket_elb" "$region"
+    _verify_cloudtrail "$bucket_ct" "$region"
+    return 0
+}
+
+# --patch-roles-only re-patches sources, so a previous verify result is stale: re-run it.
+_reset_verify_for_rerun() {
+    local kept=() p
+    for p in "${PHASES_COMPLETED[@]:-}"; do
+        [[ -n "$p" && "$p" != "verify_sources" ]] && kept+=("$p")
+    done
+    PHASES_COMPLETED=("${kept[@]:-}")
+    VERIFY_ROLE_OK=0; VERIFY_WARNINGS=0; VERIFY_ROLE_STALE=()
+}
+
+phase_verify_sources() {
+    log_phase "Phase 13b: Verify Sources (role ARN, S3 wiring, CloudTrail)"
+
+    if _phase_done "verify_sources"; then
+        log_skip "verify_sources" "already completed in a previous run (state file) — not re-running"
+        return 0
+    fi
+
+    local account region
+    while IFS=$'\t' read -r account region; do
+        [[ -z "$account" ]] && continue
+        _verify_instance "$account" "$region"
+    done < <( echo "$INSTANCES_JSON" | jq -r '.[] | [.account, .region] | @tsv' )
+
+    log_info "[VERIFY] Done: ${VERIFY_ROLE_OK} instance(s) with correct role ARNs, ${#VERIFY_ROLE_STALE[@]} stale, ${VERIFY_WARNINGS} warning(s)."
+    _mark_phase_done "verify_sources"
+}
+
+_patch_roles_instance() {
+    local account="$1" region="$2"
+    _resolve_instance_ctx "$account" "$region" || return 0
+
+    local AKI="$CTX_AKI" SAK="$CTX_SAK" ST="$CTX_ST"
+    local stack_name="$CTX_STACK" new_role_arn="$CTX_ROLE_ARN" collector_id="$CTX_COLLECTOR_ID"
+    local alb_e="$CTX_ALB_E" ct_e="$CTX_CT_E" elb_e="$CTX_ELB_E"
+
+    # List sources and patch stale roleARNs
+    local sources_json
+    sources_json=$( sumo_get "/api/v1/collectors/${collector_id}/sources" )
+
+    local stale_ids
+    stale_ids=$( echo "$sources_json" | jq -r \
+        --arg new_arn  "$new_role_arn" \
+        --arg region   "$region" \
+        --arg alb_e    "$alb_e" \
+        --arg ct_e     "$ct_e" \
+        --arg elb_e    "$elb_e" \
+        '
+        .sources[]
+        | select(
+            (.name | contains($region)) and
+            .thirdPartyRef.resources != null and
+            (.thirdPartyRef.resources[].authentication.roleARN? // "" | . != "" and . != $new_arn)
+          )
+        | select( ((.name | startswith("alb-logs"))         | not) or ($alb_e == "Yes") )
+        | select( ((.name | startswith("cloudtrail-logs"))  | not) or ($ct_e  == "Yes") )
+        | select( ((.name | startswith("classic-lb-logs"))  | not) or ($elb_e == "Yes") )
+        | .id' )
+
+    if [[ -z "$stale_ids" ]]; then
+        log_info "    All sources already have the correct role ARN."
+        return 0
+    fi
+
+    local header_file
+    header_file=$( mktemp /tmp/awso_ss_headers_XXXXXX )
+    TEMP_FILES+=("$header_file")
+
+    while IFS= read -r source_id; do
+        local source_name
+        source_name=$( echo "$sources_json" | jq -r --argjson id "$source_id" \
+            '.sources[] | select(.id == $id) | .name' )
+
+        local body etag
+        body=$( sumo_get_with_etag "/api/v1/collectors/${collector_id}/sources/${source_id}" "$header_file" )
+        etag=$( grep -i '^etag:' "$header_file" | tr -d '\r' | awk '{print $2}' )
+
+        if [[ -z "$etag" ]]; then
+            log_warn "    No ETag for source '${source_name}' — skipping."
+            continue
+        fi
+
+        local patched_body
+        patched_body=$( echo "$body" | jq --arg new_arn "$new_role_arn" \
+            '.source.thirdPartyRef.resources[].authentication.roleARN = $new_arn' )
+
+        local put_response http_status
+        put_response=$( sumo_put_if_match \
+            "/api/v1/collectors/${collector_id}/sources/${source_id}" \
+            "$patched_body" "$etag" )
+        http_status=$( echo "$put_response" | tail -1 )
+
+        if [[ "$http_status" == "200" ]]; then
+            log_info "    Patched: ${source_name} (${source_id})"
+            SOURCES_PATCHED=$(( SOURCES_PATCHED + 1 ))
+        else
+            log_warn "    Failed to patch '${source_name}' — HTTP ${http_status}"
+        fi
+    done <<< "$stale_ids"
+}
+
 phase_patch_role_arns() {
     log_phase "Phase 13: Patch Sumo Source Role ARNs"
 
     if _phase_done "patch_role_arns"; then
-        log_info "Already completed — skipping."
+        log_skip "patch_role_arns" "already completed in a previous run (state file) — not re-running"
         return 0
     fi
 
-    # Process each unique account
-    local accounts
-    accounts=$( echo "$INSTANCES_JSON" | jq -r '[.[].account] | unique | .[]' )
-
-    while IFS= read -r account; do
-        local regions_for_account=()
-        read -ra regions_for_account <<< "$( echo "$INSTANCES_JSON" | jq -r \
-            --arg a "$account" '.[] | select(.account == $a) | .region' | tr '\n' ' ' )"
-
-        log_info "Patching sources in account ${account}..."
-
-        # Assume execution role in member account
-        local exec_role_arn="arn:aws:iam::${account}:role/${EXECUTION_ROLE_NAME}"
-        local creds
-        creds=$( aws_cmd sts assume-role \
-            --role-arn "$exec_role_arn" \
-            --role-session-name "awso-patch-roles" \
-            --output json 2>/dev/null ) || {
-            log_warn "  Cannot assume ${exec_role_arn} — skipping account ${account}."
-            continue
-        }
-
-        local AKI SAK ST
-        AKI=$( echo "$creds" | jq -r '.Credentials.AccessKeyId' )
-        SAK=$( echo "$creds" | jq -r '.Credentials.SecretAccessKey' )
-        ST=$(  echo "$creds" | jq -r '.Credentials.SessionToken' )
-
-        local target_stackset="$STACKSET_NAME"
-        [[ -n "$NEW_STACKSET_NAME" ]] && target_stackset="$NEW_STACKSET_NAME"
-
-        for region in "${regions_for_account[@]}"; do
-            log_info "  Region: ${region}"
-
-            # Resolve the CloudFormation stack ARN for this instance.
-            # describe-stack-instance targets a single instance directly and always
-            # returns the StackId when the stack exists (more reliable than list-stack-instances
-            # filters, which can return an empty StackId mid-update).
-            local stack_name
-            stack_name=$( aws_cmd cloudformation describe-stack-instance \
-                --stack-set-name          "$target_stackset" \
-                --stack-instance-account  "$account" \
-                --stack-instance-region   "$region" \
-                --region "$HOME_REGION" \
-                --output json 2>/dev/null \
-                | jq -r '.StackInstance.StackId // ""' )
-
-            [[ -z "$stack_name" ]] && { log_warn "    No stack found for ${account}/${region} — skipping."; continue; }
-
-            # Find CreateCommonResources nested stack
-            local nested_stack_id
-            nested_stack_id=$( AWS_ACCESS_KEY_ID="$AKI" AWS_SECRET_ACCESS_KEY="$SAK" AWS_SESSION_TOKEN="$ST" \
-                aws cloudformation list-stack-resources \
-                --stack-name "$stack_name" \
-                --region "$region" \
-                --output json 2>/dev/null \
-                | jq -r '
-                    .StackResourceSummaries[]
-                    | select(.LogicalResourceId == "CreateCommonResources")
-                    | .PhysicalResourceId' )
-
-            [[ -z "$nested_stack_id" || "$nested_stack_id" == "null" ]] && {
-                log_warn "    CreateCommonResources not found in ${account}/${region} — skipping."
-                continue
-            }
-
-            # Get new IAM role ARN from nested stack
-            local role_name
-            role_name=$( AWS_ACCESS_KEY_ID="$AKI" AWS_SECRET_ACCESS_KEY="$SAK" AWS_SESSION_TOKEN="$ST" \
-                aws cloudformation describe-stack-resource \
-                --stack-name "$nested_stack_id" \
-                --logical-resource-id SumoLogicSourceRole \
-                --region "$region" \
-                --output json 2>/dev/null \
-                | jq -r '.StackResourceDetail.PhysicalResourceId // ""' )
-
-            [[ -z "$role_name" || "$role_name" == "null" ]] && {
-                log_warn "    SumoLogicSourceRole not found in ${account}/${region} — skipping."
-                continue
-            }
-
-            local new_role_arn="arn:aws:iam::${account}:role/${role_name}"
-            log_info "    New role ARN: ${new_role_arn}"
-
-            # Find the Sumo collector for this account
-            local alias
-            alias=$( echo "$ACCOUNT_ALIAS_MAP" | jq -r --arg a "$account" '.[$a]' )
-            local expected_collector="aws-observability-${alias}-${account}"
-            local collector_id
-            collector_id=$( sumo_get "/api/v1/collectors?name=${expected_collector}" \
-                | jq -r '.collectors[] | select(.name == "'"$expected_collector"'") | .id' 2>/dev/null | head -1 )
-
-            if [[ -z "$collector_id" ]]; then
-                # Fallback: must match BOTH startswith("aws-observability") AND endswith("-{account}")
-                local _offset=0
-                while true; do
-                    local _page
-                    _page=$( sumo_get "/api/v1/collectors?limit=1000&offset=${_offset}" )
-                    collector_id=$( echo "$_page" | jq -r --arg acct "$account" \
-                        '[.collectors[] | select(
-                            (.name | startswith("aws-observability")) and
-                            (.name | endswith("-" + $acct))
-                        )] | .[0].id // ""' )
-                    [[ -n "$collector_id" ]] && break
-                    local _returned
-                    _returned=$( echo "$_page" | jq '.collectors | length' )
-                    [[ "$_returned" -lt 1000 ]] && break
-                    _offset=$(( _offset + 1000 ))
-                done
-            fi
-
-            if [[ -z "$collector_id" ]]; then
-                log_warn "    aws-observability collector not found for account ${account} — skipping."
-                continue
-            fi
-            log_info "    Collector ID: ${collector_id}"
-
-            # Read stack parameters to determine which source types are enabled.
-            # Skip patching sources for disabled types — they are orphaned from v2.x and
-            # their underlying AWS resources may no longer exist, causing HTTP 400 on PUT.
-            local stack_params
-            stack_params=$( AWS_ACCESS_KEY_ID="$AKI" AWS_SECRET_ACCESS_KEY="$SAK" AWS_SESSION_TOKEN="$ST" \
-                aws cloudformation describe-stacks \
-                --stack-name "$stack_name" \
-                --region "$region" \
-                --output json 2>/dev/null \
-                | jq '.Stacks[0].Parameters // []' )
-
-            local alb_e ct_e elb_e
-            alb_e=$( echo "$stack_params" | jq -r '(map(select(.ParameterKey == "Section5bALBCreateLogSource"))          | .[0].ParameterValue // "Yes")' )
-            ct_e=$(  echo "$stack_params" | jq -r '(map(select(.ParameterKey == "Section6aCreateCloudTrailLogSource"))   | .[0].ParameterValue // "Yes")' )
-            elb_e=$( echo "$stack_params" | jq -r '(map(select(.ParameterKey == "Section8bELBCreateLogSource"))          | .[0].ParameterValue // "Yes")' )
-            log_info "    Source types enabled — ALB: ${alb_e}, CloudTrail: ${ct_e}, CLB: ${elb_e}"
-
-            # List sources and patch stale roleARNs
-            local sources_json
-            sources_json=$( sumo_get "/api/v1/collectors/${collector_id}/sources" )
-
-            local stale_ids
-            stale_ids=$( echo "$sources_json" | jq -r \
-                --arg new_arn  "$new_role_arn" \
-                --arg region   "$region" \
-                --arg alb_e    "$alb_e" \
-                --arg ct_e     "$ct_e" \
-                --arg elb_e    "$elb_e" \
-                '
-                .sources[]
-                | select(
-                    (.name | contains($region)) and
-                    .thirdPartyRef.resources != null and
-                    (.thirdPartyRef.resources[].authentication.roleARN? // "" | . != "" and . != $new_arn)
-                  )
-                | select( ((.name | startswith("alb-logs"))         | not) or ($alb_e == "Yes") )
-                | select( ((.name | startswith("cloudtrail-logs"))  | not) or ($ct_e  == "Yes") )
-                | select( ((.name | startswith("classic-lb-logs"))  | not) or ($elb_e == "Yes") )
-                | .id' )
-
-            if [[ -z "$stale_ids" ]]; then
-                log_info "    All sources already have the correct role ARN."
-                continue
-            fi
-
-            local header_file
-            header_file=$( mktemp /tmp/awso_ss_headers_XXXXXX )
-            TEMP_FILES+=("$header_file")
-
-            while IFS= read -r source_id; do
-                local source_name
-                source_name=$( echo "$sources_json" | jq -r --argjson id "$source_id" \
-                    '.sources[] | select(.id == $id) | .name' )
-
-                local body etag
-                body=$( sumo_get_with_etag "/api/v1/collectors/${collector_id}/sources/${source_id}" "$header_file" )
-                etag=$( grep -i '^etag:' "$header_file" | tr -d '\r' | awk '{print $2}' )
-
-                if [[ -z "$etag" ]]; then
-                    log_warn "    No ETag for source '${source_name}' — skipping."
-                    continue
-                fi
-
-                local patched_body
-                patched_body=$( echo "$body" | jq --arg new_arn "$new_role_arn" \
-                    '.source.thirdPartyRef.resources[].authentication.roleARN = $new_arn' )
-
-                local put_response http_status
-                put_response=$( sumo_put_if_match \
-                    "/api/v1/collectors/${collector_id}/sources/${source_id}" \
-                    "$patched_body" "$etag" )
-                http_status=$( echo "$put_response" | tail -1 )
-
-                if [[ "$http_status" == "200" ]]; then
-                    log_info "    Patched: ${source_name} (${source_id})"
-                    SOURCES_PATCHED=$(( SOURCES_PATCHED + 1 ))
-                else
-                    log_warn "    Failed to patch '${source_name}' — HTTP ${http_status}"
-                fi
-            done <<< "$stale_ids"
-        done
-    done <<< "$accounts"
+    local account region
+    while IFS=$'\t' read -r account region; do
+        [[ -z "$account" ]] && continue
+        log_info "Patching sources in ${account}/${region}..."
+        _patch_roles_instance "$account" "$region"
+    done < <( echo "$INSTANCES_JSON" | jq -r '.[] | [.account, .region] | @tsv' )
 
     log_info "Role ARN patch complete. ${SOURCES_PATCHED} source(s) updated."
     _mark_phase_done "patch_role_arns"
@@ -2092,8 +2541,23 @@ phase_report() {
     echo -e "${GREEN}  Instances       : ${total_instances}${NC}"
     echo -e "${GREEN}  FERs renamed    : ${FER_RENAMED_COUNT}${NC}"
     echo -e "${GREEN}  Sources patched : ${SOURCES_PATCHED}${NC}"
+    if _phase_done "verify_sources" || [[ "$MIGRATION_MODE" == "select" ]]; then
+        echo -e "${GREEN}  Role ARN check  : ${VERIFY_ROLE_OK}/${total_instances} instance(s) OK${NC}"
+        if [[ ${#VERIFY_ROLE_STALE[@]} -gt 0 ]]; then
+            echo -e "${YELLOW}  Stale role ARNs : ${#VERIFY_ROLE_STALE[@]} (re-run with --patch-roles-only)${NC}"
+            local _st
+            for _st in "${VERIFY_ROLE_STALE[@]}"; do echo -e "${YELLOW}    ${_st}${NC}"; done
+        fi
+        echo -e "${GREEN}  Verify warnings : ${VERIFY_WARNINGS} (see log: grep '\\[VERIFY\\]')${NC}"
+    fi
     echo -e "${GREEN}  Log file        : ${LOG_FILE}${NC}"
     echo ""
+    if [[ "$(echo "$INSTANCE_TIMING" | jq 'length')" -gt 0 ]]; then
+        echo -e "${GREEN}  Per-instance migration time (delete -> patched):${NC}"
+        echo "$INSTANCE_TIMING" | jq -r 'to_entries[] | select(.value.seconds != null)
+            | "    \(.key)  \(.value.start | strftime("%H:%M:%S")) -> \(.value.end | strftime("%H:%M:%S"))  (\(.value.seconds / 60 | floor)m \(.value.seconds % 60)s)"'
+        echo ""
+    fi
 }
 
 # ============================================================
@@ -2222,7 +2686,7 @@ main() {
     fi
 
     # Log file
-    LOG_FILE="./migration_stackset_$( date +%Y%m%d_%H%M%S ).log"
+    LOG_FILE="./awso_stackset_migration_$( date +%Y%m%d_%H%M%S ).log"
 
     echo -e "${BLUE}AWSO StackSet Migration v${SCRIPT_VERSION}${NC}"
     echo -e "${BLUE}Log file: ${LOG_FILE}${NC}"
@@ -2237,6 +2701,8 @@ main() {
 
     if [[ "$PATCH_ROLES_ONLY" == true ]]; then
         phase_patch_role_arns
+        _reset_verify_for_rerun
+        phase_verify_sources
         phase_report
         return 0
     fi
@@ -2246,16 +2712,34 @@ main() {
     phase_map_params
     phase_confirm
     phase_update_rod
-    phase_delete_instances
-    phase_fer_cleanup
-    phase_metric_rules_cleanup
-    phase_create_stackset
-    phase_create_instances
-    phase_verify
-    phase_patch_role_arns
+
+    if [[ "$MIGRATION_MODE" == "select" ]]; then
+        # Select mode: v3 goes into a separate StackSet, so each instance is
+        # migrated end-to-end (delete -> create -> patch) before the next one.
+        phase_fer_cleanup
+        phase_metric_rules_cleanup
+        phase_create_stackset
+        phase_rolling_migrate
+        log_skip "delete_instances"  "select mode: instances are deleted one at a time inside rolling_migrate (R1)"
+        log_skip "create_instances"  "select mode: instances are created one at a time inside rolling_migrate (R2)"
+        log_skip "patch_role_arns"   "select mode: role ARNs are patched one at a time inside rolling_migrate (R3)"
+        log_skip "verify_sources"    "select mode: each instance is verified inside rolling_migrate (R4)"
+        phase_verify
+    else
+        log_skip "rolling_migrate"   "all mode: uses the batch delete -> create -> patch flow"
+        phase_delete_instances
+        phase_fer_cleanup
+        phase_metric_rules_cleanup
+        phase_create_stackset
+        phase_create_instances
+        phase_verify
+        phase_patch_role_arns
+        phase_verify_sources
+    fi
     phase_report
 
     log_info "Migration complete."
 }
 
 main "$@"
+exit $?
