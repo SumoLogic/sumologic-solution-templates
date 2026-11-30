@@ -10,7 +10,7 @@ For more details, Please look at [Sumo Logic AWS Observability Help Document](ht
 
 ## Using AWS Observability with Sumo Logic API Allowlist
 
-When Sumo Logic API allowlist is enabled, Lambda functions calling Sumo Logic APIs must use a static outbound IP. Deploy [static_outbound_ip.template.yaml](templates/static_outbound_ip.template.yaml) to create a NAT Gateway with Elastic IP network, AWS Observability picks it up automatically from SSM Parameter Store (`/sumologic/awso/network`).
+When Sumo Logic API allowlist is enabled, Lambda functions calling Sumo Logic APIs must use a static outbound IP. Deploy [static_outbound_ip.template.yaml](templates/static_outbound_ip.template.yaml) to create a NAT Gateway with Elastic IP network, AWS Observability picks it up automatically from SSM Parameter Store (default names under `/sumologic/awso/network`, each name can be changed through a parameter).
 
 1. Deploy `static_outbound_ip.template.yaml` in each account and region where AWS Observability is deployed.
    - `NewVPC` - creates VPC, Internet Gateway, public subnet, NAT Gateway with Elastic IP and two private subnets.
@@ -25,8 +25,8 @@ When Sumo Logic API allowlist is enabled, Lambda functions calling Sumo Logic AP
      ```
 
      For many accounts and regions, list them in a CSV (see `scripts/static_ip_ssm_inputs.sample.csv`) and run `python3 scripts/StaticIpSsmInputsPopulate.py -f inputs.csv --dry-run`, then again without `--dry-run`.
-2. Add the `NatPublicIp` stack output to Sumo Logic API allowlist.
-3. Deploy or update AWS Observability. AWS Observability checks SSM Parameter Store on every deployment, update and upgrade. If AWS Observability is already deployed, update the stack (any parameter change) or upgrade it to pick up the network. CloudFormation rejects an update with no changes. The static outbound IP used is shown in stack output `SumoAPIOutboundIP`.
+2. Add the IP shown in the `SSMNatPublicIpParameter` stack output to Sumo Logic API allowlist. The `SSMPrivateSubnetIdsParameter` and `SSMSecurityGroupIdParameter` outputs show the SSM parameter names and values that AWS Observability reads.
+3. Deploy or update AWS Observability. If you changed the SSM parameter names in step 1, set the same names in AWS Observability (`SSM Parameter Name for Lambda Private Subnet IDs` and `SSM Parameter Name for Lambda Security Group ID`). AWS Observability checks SSM Parameter Store on every deployment, update and upgrade. If AWS Observability is already deployed, update the stack (any parameter change) or upgrade it to pick up the network. CloudFormation rejects an update with no changes. Stack output `LambdaVpcAttached` shows whether the Lambda functions were attached to the VPC.
 
 Notes:
 - Delete the AWS Observability stack before deleting the static outbound IP stack, Sumo Logic resources are removed through the NAT Gateway.

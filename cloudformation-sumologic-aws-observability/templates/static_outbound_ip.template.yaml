@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: "Version - v3.1.0: Template to setup static outbound IP (NAT Gateway with Elastic IP) network for AWS Observability Lambda functions calling Sumo Logic APIs when Sumo Logic API allowlist is enabled. Network details are stored in SSM Parameter Store and picked up automatically by AWS Observability. Deploy this stack before AWS Observability and add the NatPublicIp output to Sumo Logic API allowlist."
+Description: "Version - v3.1.0: Template to setup static outbound IP (NAT Gateway with Elastic IP) network for AWS Observability Lambda functions calling Sumo Logic APIs when Sumo Logic API allowlist is enabled. Network details are stored in SSM Parameter Store (default path /sumologic/awso/network) and picked up automatically by AWS Observability. Deploy this stack before AWS Observability and add the IP shown in the SSMNatPublicIpParameter output to the Sumo Logic API allowlist."
 
 Metadata:
   cfn-lint:
@@ -26,6 +26,15 @@ Metadata:
           - Section3bExistingPrivateSubnetIds
           - Section3cExistingSecurityGroupId
 
+      - Label:
+          default: "4. SSM Parameter Names"
+        Parameters:
+          - Section4aVpcIdSSMParameter
+          - Section4bPrivateSubnetIdsSSMParameter
+          - Section4cSecurityGroupIdSSMParameter
+          - Section4dElasticIPAllocationIdSSMParameter
+          - Section4eNatPublicIpSSMParameter
+
     ParameterLabels:
       Section1aNetworkOption:
         default: "Network Option"
@@ -39,19 +48,29 @@ Metadata:
         default: "Existing Private Subnet IDs"
       Section3cExistingSecurityGroupId:
         default: "Existing Security Group ID"
+      Section4aVpcIdSSMParameter:
+        default: "SSM Parameter Name for VPC ID"
+      Section4bPrivateSubnetIdsSSMParameter:
+        default: "SSM Parameter Name for Private Subnet IDs"
+      Section4cSecurityGroupIdSSMParameter:
+        default: "SSM Parameter Name for Security Group ID"
+      Section4dElasticIPAllocationIdSSMParameter:
+        default: "SSM Parameter Name for Elastic IP Allocation ID (input)"
+      Section4eNatPublicIpSSMParameter:
+        default: "SSM Parameter Name for NAT Public IP"
 
 Parameters:
   Section1aNetworkOption:
     Type: String
     Description: "NewVPC - Creates a new VPC with Internet Gateway, public subnet, NAT Gateway with Elastic IP and two private subnets.
-                  ExistingVPC - Uses an existing VPC. Validates what is provided (VPC, private subnets, Elastic IP, security group) and creates only the missing components. Provide the inputs as parameters (single account) or publish them in SSM Parameter Store under /sumologic/awso/network/ (vpc-id, private-subnet-ids, elastic-ip-allocation-id, security-group-id) in each account and region (StackSets). Parameters win over SSM."
+                  ExistingVPC - Uses an existing VPC. Validates what is provided (VPC, private subnets, Elastic IP, security group) and creates only the missing components. Provide the inputs as parameters (single account) or publish them in SSM Parameter Store under the names given in section 4 (defaults /sumologic/awso/network/vpc-id, private-subnet-ids, elastic-ip-allocation-id, security-group-id) in each account and region (StackSets). Parameters win over SSM."
     Default: 'NewVPC'
     AllowedValues:
       - 'NewVPC'
       - 'ExistingVPC'
   Section1bElasticIPAllocationId:
     Type: String
-    Description: "Optional. Provide an existing Elastic IP allocation ID (eipalloc-xxxx) already added to Sumo Logic API allowlist. Used only when a NAT Gateway is created. If blank, SSM parameter /sumologic/awso/network/elastic-ip-allocation-id is used for ExistingVPC when present, otherwise a new Elastic IP is allocated."
+    Description: "Optional. Provide an existing Elastic IP allocation ID (eipalloc-xxxx) already added to Sumo Logic API allowlist. Used only when a NAT Gateway is created. If blank, the SSM parameter named in Section4dElasticIPAllocationIdSSMParameter is used for ExistingVPC when present, otherwise a new Elastic IP is allocated."
     Default: ""
     AllowedPattern: "^$|^eipalloc-[0-9a-f]+$"
     ConstraintDescription: "Elastic IP allocation ID must be blank or start with eipalloc-."
@@ -65,20 +84,51 @@ Parameters:
 
   Section3aExistingVpcId:
     Type: String
-    Description: "Used when Network Option is ExistingVPC. Provide the existing VPC ID (vpc-xxxx). If blank, the VPC ID is read from SSM parameter /sumologic/awso/network/vpc-id in this account and region, which lets StackSets use one set of parameters for all accounts and regions."
+    Description: "Used when Network Option is ExistingVPC. Provide the existing VPC ID (vpc-xxxx). If blank, the VPC ID is read from the SSM parameter named in Section4aVpcIdSSMParameter in this account and region, which lets StackSets use one set of parameters for all accounts and regions."
     Default: ""
     AllowedPattern: "^$|^vpc-[0-9a-f]+$"
     ConstraintDescription: "VPC ID must be blank or start with vpc-."
   Section3bExistingPrivateSubnetIds:
     Type: CommaDelimitedList
-    Description: "Optional, used when Network Option is ExistingVPC. Comma separated private subnet IDs routing 0.0.0.0/0 to a NAT Gateway. If blank, SSM parameter /sumologic/awso/network/private-subnet-ids is used when present, otherwise NAT routed subnets are discovered or created."
+    Description: "Optional, used when Network Option is ExistingVPC. Comma separated private subnet IDs routing 0.0.0.0/0 to a NAT Gateway. If blank, the SSM parameter named in Section4bPrivateSubnetIdsSSMParameter is used when present, otherwise NAT routed subnets are discovered or created."
     Default: ""
   Section3cExistingSecurityGroupId:
     Type: String
-    Description: "Optional, used when Network Option is ExistingVPC. Existing security group ID (sg-xxxx) for the Lambda functions. It must be in the VPC and allow outbound tcp/443, it is never modified. If blank, SSM parameter /sumologic/awso/network/security-group-id is used when present, otherwise a security group is created."
+    Description: "Optional, used when Network Option is ExistingVPC. Existing security group ID (sg-xxxx) for the Lambda functions. It must be in the VPC and allow outbound tcp/443, it is never modified. If blank, the SSM parameter named in Section4cSecurityGroupIdSSMParameter is used when present, otherwise a security group is created."
     Default: ""
     AllowedPattern: "^$|^sg-[0-9a-f]+$"
     ConstraintDescription: "Security group ID must be blank or start with sg-."
+
+  Section4aVpcIdSSMParameter:
+    Type: String
+    Description: "Full SSM parameter name for the VPC ID. Read as an input for ExistingVPC when the VPC ID parameter is blank, and written as an output. The names are shown in the stack outputs."
+    Default: "/sumologic/awso/network/vpc-id"
+    AllowedPattern: "^(/[A-Za-z0-9_.-]+)+$"
+    ConstraintDescription: "Must be a full SSM parameter name starting with /, for example /sumologic/awso/network/vpc-id."
+  Section4bPrivateSubnetIdsSSMParameter:
+    Type: String
+    Description: "Full SSM parameter name for the private subnet IDs. Read as an input for ExistingVPC when the subnet parameter is blank, and written as an output. Pass this name to AWS Observability."
+    Default: "/sumologic/awso/network/private-subnet-ids"
+    AllowedPattern: "^(/[A-Za-z0-9_.-]+)+$"
+    ConstraintDescription: "Must be a full SSM parameter name starting with /, for example /sumologic/awso/network/private-subnet-ids."
+  Section4cSecurityGroupIdSSMParameter:
+    Type: String
+    Description: "Full SSM parameter name for the Lambda security group ID. Read as an input for ExistingVPC when the security group parameter is blank, and written as an output. Pass this name to AWS Observability."
+    Default: "/sumologic/awso/network/security-group-id"
+    AllowedPattern: "^(/[A-Za-z0-9_.-]+)+$"
+    ConstraintDescription: "Must be a full SSM parameter name starting with /, for example /sumologic/awso/network/security-group-id."
+  Section4dElasticIPAllocationIdSSMParameter:
+    Type: String
+    Description: "Full SSM parameter name for an Elastic IP allocation ID, read as an input for ExistingVPC when the Elastic IP parameter is blank. Never written by this stack."
+    Default: "/sumologic/awso/network/elastic-ip-allocation-id"
+    AllowedPattern: "^(/[A-Za-z0-9_.-]+)+$"
+    ConstraintDescription: "Must be a full SSM parameter name starting with /, for example /sumologic/awso/network/elastic-ip-allocation-id."
+  Section4eNatPublicIpSSMParameter:
+    Type: String
+    Description: "Full SSM parameter name where the static outbound IP is written, last, once the network is ready."
+    Default: "/sumologic/awso/network/nat-public-ip"
+    AllowedPattern: "^(/[A-Za-z0-9_.-]+)+$"
+    ConstraintDescription: "Must be a full SSM parameter name starting with /, for example /sumologic/awso/network/nat-public-ip."
 
 Conditions:
   new_vpc: !Equals [ !Ref Section1aNetworkOption, 'NewVPC' ]
@@ -95,12 +145,6 @@ Conditions:
     - !Condition lookup_eip
 
 Mappings:
-  # AWS Observability reads the network details from this fixed path. Customers can also publish ExistingVPC inputs
-  # here: vpc-id (required for ExistingVPC when the VPC ID parameter is blank), private-subnet-ids,
-  # elastic-ip-allocation-id and security-group-id (all optional).
-  StaticOutboundIP:
-    SSM:
-      Prefix: "/sumologic/awso/network"
   RegionMap:
     us-east-1:
       bucketname: appdevzipfiles-us-east-1
@@ -412,15 +456,20 @@ Resources:
                   - ssm:PutParameter
                   - ssm:AddTagsToResource
                   - ssm:ListTagsForResource
-                Resource: !Sub
-                  - "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SSMPrefix}/*"
-                  - SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section4aVpcIdSSMParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section4bPrivateSubnetIdsSSMParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section4cSecurityGroupIdSSMParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section4dElasticIPAllocationIdSSMParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section4eNatPublicIpSSMParameter}"
               - Effect: Allow
                 Action:
                   - ssm:DeleteParameter
-                Resource: !Sub
-                  - "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SSMPrefix}/*"
-                  - SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section4aVpcIdSSMParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section4bPrivateSubnetIdsSSMParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section4cSecurityGroupIdSSMParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section4eNatPublicIpSSMParameter}"
                 Condition:
                   StringEquals:
                     aws:ResourceTag/CreatedBy: sumologic-awso
@@ -463,7 +512,11 @@ Resources:
       PrivateSubnetIds: !Join [ ",", !Ref Section3bExistingPrivateSubnetIds ]
       SecurityGroupId: !Ref Section3cExistingSecurityGroupId
       StackId: !Ref AWS::StackId
-      SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
+      VpcIdParameter: !Ref Section4aVpcIdSSMParameter
+      PrivateSubnetIdsParameter: !Ref Section4bPrivateSubnetIdsSSMParameter
+      SecurityGroupIdParameter: !Ref Section4cSecurityGroupIdSSMParameter
+      ElasticIPAllocationIdParameter: !Ref Section4dElasticIPAllocationIdSSMParameter
+      NatPublicIpParameter: !Ref Section4eNatPublicIpSSMParameter
 
   # ---------------------------------------------------------------
   # Common - Lambda security group and SSM parameters
@@ -495,9 +548,7 @@ Resources:
     Type: AWS::SSM::Parameter
     Condition: new_vpc
     Properties:
-      Name: !Sub
-        - "${SSMPrefix}/private-subnet-ids"
-        - SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
+      Name: !Ref Section4bPrivateSubnetIdsSSMParameter
       Type: StringList
       Description: "Private subnets (routed through NAT Gateway) for SumoLogic AWS Observability Lambda functions."
       Value: !Join [ ",", [ !Ref PrivateSubnetA, !Ref PrivateSubnetB ] ]
@@ -506,9 +557,7 @@ Resources:
     Type: AWS::SSM::Parameter
     Condition: new_vpc
     Properties:
-      Name: !Sub
-        - "${SSMPrefix}/security-group-id"
-        - SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
+      Name: !Ref Section4cSecurityGroupIdSSMParameter
       Type: String
       Description: "Security group for SumoLogic AWS Observability Lambda functions."
       Value: !GetAtt LambdaSecurityGroup.GroupId
@@ -517,9 +566,7 @@ Resources:
     Type: AWS::SSM::Parameter
     Condition: new_vpc
     Properties:
-      Name: !Sub
-        - "${SSMPrefix}/vpc-id"
-        - SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
+      Name: !Ref Section4aVpcIdSSMParameter
       Type: String
       Description: "VPC for SumoLogic AWS Observability Lambda functions."
       Value: !Ref VPC
@@ -533,26 +580,36 @@ Resources:
       - SSMSecurityGroupId
       - SSMVpcId
     Properties:
-      Name: !Sub
-        - "${SSMPrefix}/nat-public-ip"
-        - SSMPrefix: !FindInMap [ StaticOutboundIP, SSM, Prefix ]
+      Name: !Ref Section4eNatPublicIpSSMParameter
       Type: String
       Description: "Static outbound IP of SumoLogic AWS Observability Lambda functions. Add this IP to Sumo Logic API allowlist."
       Value: !If [ eip_provided, !GetAtt ElasticIPLookup.PublicIp, !Ref NatEIP ]
 
 Outputs:
-  VpcId:
-    Description: "VPC ID used by SumoLogic AWS Observability Lambda functions."
-    Value: !If [ new_vpc, !Ref VPC, !GetAtt VPCNetworkSetup.VpcId ]
-  PrivateSubnetIds:
-    Description: "Private subnet IDs used by SumoLogic AWS Observability Lambda functions."
-    Value: !If
-      - new_vpc
-      - !Join [ ",", [ !Ref PrivateSubnetA, !Ref PrivateSubnetB ] ]
-      - !GetAtt VPCNetworkSetup.SubnetIds
-  SecurityGroupId:
-    Description: "Security group ID used by SumoLogic AWS Observability Lambda functions."
-    Value: !If [ new_vpc, !GetAtt LambdaSecurityGroup.GroupId, !GetAtt VPCNetworkSetup.SecurityGroupId ]
-  NatPublicIp:
-    Description: "Add this IP to the Sumo Logic API allowlist before deploying AWS Observability."
-    Value: !If [ new_vpc, !GetAtt SSMNatPublicIp.Value, !GetAtt VPCNetworkSetup.NatPublicIp ]
+  SSMVpcIdParameter:
+    Description: "SSM parameter name and the VPC ID stored in it."
+    Value: !Sub
+      - "${Name} - ${Value}"
+      - Name: !Ref Section4aVpcIdSSMParameter
+        Value: !If [ new_vpc, !Ref VPC, !GetAtt VPCNetworkSetup.VpcId ]
+  SSMPrivateSubnetIdsParameter:
+    Description: "SSM parameter name and the private subnet IDs stored in it. Pass the name to AWS Observability (Section9aLambdaSubnetIdsSSMParameter)."
+    Value: !Sub
+      - "${Name} - ${Value}"
+      - Name: !Ref Section4bPrivateSubnetIdsSSMParameter
+        Value: !If
+          - new_vpc
+          - !Join [ ",", [ !Ref PrivateSubnetA, !Ref PrivateSubnetB ] ]
+          - !GetAtt VPCNetworkSetup.SubnetIds
+  SSMSecurityGroupIdParameter:
+    Description: "SSM parameter name and the Lambda security group ID stored in it. Pass the name to AWS Observability (Section9bLambdaSecurityGroupIdSSMParameter)."
+    Value: !Sub
+      - "${Name} - ${Value}"
+      - Name: !Ref Section4cSecurityGroupIdSSMParameter
+        Value: !If [ new_vpc, !GetAtt LambdaSecurityGroup.GroupId, !GetAtt VPCNetworkSetup.SecurityGroupId ]
+  SSMNatPublicIpParameter:
+    Description: "SSM parameter name and the static outbound IP stored in it."
+    Value: !Sub
+      - "${Name} - ${Value}"
+      - Name: !Ref Section4eNatPublicIpSSMParameter
+        Value: !If [ new_vpc, !GetAtt SSMNatPublicIp.Value, !GetAtt VPCNetworkSetup.NatPublicIp ]

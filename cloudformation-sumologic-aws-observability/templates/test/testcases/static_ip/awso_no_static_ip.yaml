@@ -11,7 +11,7 @@ TestCase:
   TestName: awsoNoStaticIp
   Regions: '${SUMO_REGIONS}'
   Skip: false
-  # No /sumologic/awso/network/nat-public-ip in SSM: AWSO must behave as before, Lambdas stay outside a VPC.
+  # No /sumologic/awso/network/private-subnet-ids and security-group-id in SSM: AWSO must behave as before, Lambdas stay outside a VPC.
   Parameters:
     Values:
       Section1aSumoLogicDeployment: '${SUMO_DEPLOYMENT}'
@@ -41,7 +41,8 @@ TestCase:
     - AssertType: OutputsCheck
       Assert:
         Outputs:
-          - SumoAPIOutboundIP
+          - LambdaVpcAttached
+          - LambdaSubnetIds
     - AssertType: ParameterCheck
       Assert:
         CreateCommonResources:
