@@ -73,6 +73,12 @@ Metadata:
           - Section8dELBS3LogsBucketName
           - Section8eELBS3BucketPathExpression
 
+      - Label:
+          default: "9. Lambda VPC Configuration for Sumo Logic API Allowlist"
+        Parameters:
+          - Section9aLambdaSubnetIdsSSMParameter
+          - Section9bLambdaSecurityGroupIdSSMParameter
+
     ParameterLabels:
       Section1aSumoLogicDeployment:
         default: "Sumo Logic Deployment Name"
@@ -145,6 +151,11 @@ Metadata:
         default: "Amazon S3 Bucket Name"
       Section8eELBS3BucketPathExpression:
         default: "Path Expression for existing ELB logs"
+
+      Section9aLambdaSubnetIdsSSMParameter:
+        default: "SSM Parameter Name for Lambda Private Subnet IDs"
+      Section9bLambdaSecurityGroupIdSSMParameter:
+        default: "SSM Parameter Name for Lambda Security Group ID"
 
 Parameters:
   Section1aSumoLogicDeployment:
@@ -369,6 +380,19 @@ Parameters:
     Description: "This is required in case the above existing bucket is already configured to receive ELB access logs. If this is blank, Sumo Logic will store logs in the path expression: *AWSLogs/*/elasticloadbalancing/*"
     Default: "classicloadbalancing/AWSLogs/*/elasticloadbalancing/*"
 
+  Section9aLambdaSubnetIdsSSMParameter:
+    Type: String
+    Description: "Used only when the Sumo Logic API allowlist is enabled. Full SSM parameter name holding the private subnet IDs (comma separated, routed to a NAT Gateway with an allowlisted Elastic IP) for the Lambda functions that call Sumo Logic APIs. This is the SSMPrivateSubnetIdsParameter output of static_outbound_ip.template.yaml. If both this and the security group parameter do not exist in this account and region, Lambda functions run without a VPC."
+    Default: "/sumologic/awso/network/private-subnet-ids"
+    AllowedPattern: "^(/[A-Za-z0-9_.-]+)+$"
+    ConstraintDescription: "Must be a full SSM parameter name starting with /, for example /sumologic/awso/network/private-subnet-ids."
+  Section9bLambdaSecurityGroupIdSSMParameter:
+    Type: String
+    Description: "Used only when the Sumo Logic API allowlist is enabled. Full SSM parameter name holding the security group ID for the Lambda functions, it must allow outbound tcp/443. This is the SSMSecurityGroupIdParameter output of static_outbound_ip.template.yaml."
+    Default: "/sumologic/awso/network/security-group-id"
+    AllowedPattern: "^(/[A-Za-z0-9_.-]+)+$"
+    ConstraintDescription: "Must be a full SSM parameter name starting with /, for example /sumologic/awso/network/security-group-id."
+
 Conditions:
   # Conditions for Bucket
   create_alb_bucket: !And
@@ -461,8 +485,6 @@ Mappings:
       CloudTrailLogsSourceCategory: "aws/observability/cloudtrail/logs"
       CloudWatchLogsSourceCategory: "aws/observability/cloudwatch/logs"
       ELBLogsSourceCategory: "aws/observability/clb/logs"
-    StaticOutboundIP:
-      SSMPrefix: "/sumologic/awso/network"
   RegionMap:
     us-east-1:
       bucketname: appdevzipfiles-us-east-1
@@ -543,9 +565,9 @@ Resources:
               - Effect: Allow
                 Action:
                   - ssm:GetParameters
-                Resource: !Sub
-                  - "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SSMPrefix}/*"
-                  - SSMPrefix: !FindInMap [CommonData, StaticOutboundIP, SSMPrefix]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section9aLambdaSubnetIdsSSMParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section9bLambdaSecurityGroupIdSSMParameter}"
               - Effect: Allow
                 Action:
                   - ec2:DescribeSubnets
@@ -581,42 +603,47 @@ Resources:
 
           LOGGER = logging.getLogger()
           LOGGER.setLevel(logging.INFO)
-          NAMES = ["private-subnet-ids", "security-group-id", "nat-public-ip", "vpc-id"]
-          NOT_CONFIGURED = {"SubnetIds": "", "SecurityGroupId": "", "NatPublicIp": "Not configured", "VpcId": ""}
+          NOT_CONFIGURED = {"VpcAttached": "No", "SubnetIds": "", "SecurityGroupId": "", "VpcId": ""}
 
 
-          def get_network_config(prefix):
+          def get_network_config(subnet_param, group_param):
+              if subnet_param == group_param:
+                  raise Exception("The subnet IDs and security group ID must use different SSM parameter names.")
               ssm = boto3.client("ssm")
-              response = ssm.get_parameters(Names=[f"{prefix}/{name}" for name in NAMES])
-              values = {p["Name"].rsplit("/", 1)[-1]: p["Value"] for p in response.get("Parameters", [])}
-              # nat-public-ip is written last by static_outbound_ip.template.yaml. Without it the network is not
-              # configured, the other names may be inputs published by the customer for that template.
-              if not values.get("nat-public-ip"):
-                  LOGGER.info("No static outbound IP configuration found under %s.", prefix)
+              response = ssm.get_parameters(Names=[subnet_param, group_param])
+              values = {p["Name"]: p["Value"] for p in response.get("Parameters", [])}
+              # Both are written by static_outbound_ip.template.yaml. When neither exists the Lambda functions run
+              # without a VPC, when only one exists the configuration is incomplete.
+              missing = [name for name in (subnet_param, group_param) if not values.get(name)]
+              if len(missing) == 2:
+                  LOGGER.info("SSM parameters %s and %s not found, Lambda functions will not be attached to a VPC.",
+                              subnet_param, group_param)
                   return NOT_CONFIGURED
-              missing = [name for name in NAMES if not values.get(name)]
               if missing:
-                  raise Exception(f"Incomplete static outbound IP configuration under {prefix}, missing {missing}. "
-                                  f"Redeploy static_outbound_ip.template.yaml or delete the remaining parameters.")
-              vpc_id = values["vpc-id"]
-              subnet_ids = [s.strip() for s in values["private-subnet-ids"].split(",") if s.strip()]
+                  raise Exception(f"Incomplete Lambda VPC configuration, SSM parameter {missing[0]} was not found. "
+                                  f"Redeploy static_outbound_ip.template.yaml or set both parameter names correctly.")
+              subnet_ids = [s.strip() for s in values[subnet_param].split(",") if s.strip()]
+              group_id = values[group_param].strip()
               ec2 = boto3.client("ec2")
-              for subnet in ec2.describe_subnets(SubnetIds=subnet_ids)["Subnets"]:
-                  if subnet["VpcId"] != vpc_id:
-                      raise Exception(f"Subnet {subnet['SubnetId']} does not belong to VPC {vpc_id}.")
-              for group in ec2.describe_security_groups(GroupIds=[values["security-group-id"]])["SecurityGroups"]:
+              subnets = ec2.describe_subnets(SubnetIds=subnet_ids)["Subnets"]
+              vpc_ids = {s["VpcId"] for s in subnets}
+              if len(vpc_ids) != 1:
+                  raise Exception(f"Subnets {subnet_ids} must all belong to one VPC, found {sorted(vpc_ids)}.")
+              vpc_id = vpc_ids.pop()
+              for group in ec2.describe_security_groups(GroupIds=[group_id])["SecurityGroups"]:
                   if group["VpcId"] != vpc_id:
                       raise Exception(f"Security group {group['GroupId']} does not belong to VPC {vpc_id}.")
-              LOGGER.info("Using static outbound IP %s, subnets %s.", values["nat-public-ip"], subnet_ids)
-              return {"SubnetIds": ",".join(subnet_ids), "SecurityGroupId": values["security-group-id"],
-                      "NatPublicIp": values["nat-public-ip"], "VpcId": vpc_id}
+              LOGGER.info("Attaching Lambda functions to VPC %s, subnets %s.", vpc_id, subnet_ids)
+              return {"VpcAttached": "Yes", "SubnetIds": ",".join(subnet_ids), "SecurityGroupId": group_id,
+                      "VpcId": vpc_id}
 
 
           def handler(event, context):
               LOGGER.info("Received %s request.", event.get("RequestType"))
               try:
                   if event["RequestType"] in ("Create", "Update"):
-                      data = get_network_config(event["ResourceProperties"]["SSMPrefix"])
+                      props = event["ResourceProperties"]
+                      data = get_network_config(props["SubnetIdsParameter"], props["SecurityGroupIdParameter"])
                   else:
                       data = {}
                   send_response(event, context, "SUCCESS", data)
@@ -645,7 +672,8 @@ Resources:
     Type: Custom::NetworkConfigRetrieval
     Properties:
       ServiceToken: !GetAtt StaticIpConfigLookupFunction.Arn
-      SSMPrefix: !FindInMap [CommonData, StaticOutboundIP, SSMPrefix]
+      SubnetIdsParameter: !Ref Section9aLambdaSubnetIdsSSMParameter
+      SecurityGroupIdParameter: !Ref Section9bLambdaSecurityGroupIdSSMParameter
       TemplateVersion: !FindInMap [CommonData, NestedTemplate, MPS3KeyPrefix]
       ParametersHash:
         Fn::Base64: !Sub
@@ -952,6 +980,9 @@ Resources:
               w: !FindInMap [CommonData, NestedTemplate, MPS3KeyPrefix]
 
 Outputs:
-  SumoAPIOutboundIP:
-    Description: "Static outbound IP used by Lambda functions calling Sumo Logic APIs (from static_outbound_ip.template.yaml). Add this IP to Sumo Logic API allowlist."
-    Value: !GetAtt NetworkConfigRetrieval.NatPublicIp
+  LambdaVpcAttached:
+    Description: "Yes when the Lambda functions calling Sumo Logic APIs are attached to the VPC found in the SSM parameters, otherwise No. The static outbound IP to add to the Sumo Logic API allowlist is the IP shown in the SSMNatPublicIpParameter output of static_outbound_ip.template.yaml."
+    Value: !GetAtt NetworkConfigRetrieval.VpcAttached
+  LambdaSubnetIds:
+    Description: "Private subnet IDs used by the Lambda functions calling Sumo Logic APIs. Empty when they run without a VPC."
+    Value: !GetAtt NetworkConfigRetrieval.SubnetIds

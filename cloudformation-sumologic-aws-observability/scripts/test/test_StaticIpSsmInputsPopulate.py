@@ -81,6 +81,16 @@ class WriteTests(unittest.TestCase):
         self.assertEqual(tags["ManagedBy"], P.MANAGED_TAG[1])
         self.assertEqual(set(self.run_rows(HEADER + ROW)[0]["actions"].values()), {"unchanged"})
 
+    def test_custom_parameter_names(self):
+        r = self.run_rows(HEADER + ROW, vpc_id_param="/org/net/vpc", subnet_ids_param="/org/net/subnets",
+                          sg_param="/sec/lambda-sg")[0]
+        self.assertEqual(set(r["actions"].values()), {"created"})
+        self.assertEqual(ssm().get_parameter(Name="/org/net/vpc")["Parameter"]["Value"], "vpc-0abc1234")
+        self.assertEqual(ssm().get_parameter(Name="/org/net/subnets")["Parameter"]["Type"], "StringList")
+        names = {p["Name"] for p in ssm().describe_parameters()["Parameters"]}
+        self.assertNotIn(P.PREFIX + "/vpc-id", names)
+        self.assertNotIn(P.PREFIX + "/private-subnet-ids", names)
+
     def test_conflict_then_overwrite(self):
         self.run_rows(HEADER + ROW)
         changed = ROW.replace("vpc-0abc1234", "vpc-0def5678")

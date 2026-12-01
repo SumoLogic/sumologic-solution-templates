@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Populate the AWSO static outbound IP inputs in SSM Parameter Store from a CSV.
 
-One CSV row per account and region. Writes (under /sumologic/awso/network/):
+One CSV row per account and region. Writes these SSM parameters, default names under /sumologic/awso/network/:
   vpc-id (required), private-subnet-ids, elastic-ip-allocation-id, security-group-id (optional)
+Use --vpc-id-param, --subnet-ids-param, --eip-param and --sg-param when the network stack uses other names.
 
 Parameters tagged CreatedBy=sumologic-awso are written by the network stack and are never touched.
 """
@@ -131,6 +132,20 @@ def validate_resources(ec2, row):
     return errs
 
 
+# csv column -> argparse attribute holding a custom full SSM parameter name
+NAME_ARGS = {
+    "vpc_id": "vpc_id_param",
+    "private_subnet_ids": "subnet_ids_param",
+    "elastic_ip_allocation_id": "eip_param",
+    "security_group_id": "sg_param",
+}
+
+
+def param_name(args, col):
+    """Full SSM name for a CSV column, the default is PREFIX/<short name>."""
+    return getattr(args, NAME_ARGS[col], None) or f"{PREFIX}/{PARAMS[col][0]}"
+
+
 def _tags(ssm, name):
     t = ssm.list_tags_for_resource(ResourceType="Parameter", ResourceId=name)["TagList"]
     return {x["Key"]: x["Value"] for x in t}
@@ -147,7 +162,7 @@ def process_row(row, base, args, partition):
                 return res
         ssm = sess.client("ssm", region_name=row["region"])
         for col, (short, typ) in PARAMS.items():
-            name = f"{PREFIX}/{short}"
+            name = param_name(args, col)
             value = row.get(col, "")
             try:
                 current = ssm.get_parameter(Name=name)["Parameter"]["Value"]
@@ -223,6 +238,10 @@ def main(argv=None):
     p.add_argument("--overwrite", action="store_true", help="replace existing parameters with a different value")
     p.add_argument("--prune", action="store_true", help="delete script-managed parameters whose CSV cell is blank")
     p.add_argument("--validate-resources", action="store_true", help="check the IDs exist and belong together")
+    p.add_argument("--vpc-id-param", help="full SSM parameter name for the VPC ID (default: %s/vpc-id)" % PREFIX)
+    p.add_argument("--subnet-ids-param", help="full SSM parameter name for the private subnet IDs (default: %s/private-subnet-ids)" % PREFIX)
+    p.add_argument("--eip-param", help="full SSM parameter name for the Elastic IP allocation ID (default: %s/elastic-ip-allocation-id)" % PREFIX)
+    p.add_argument("--sg-param", help="full SSM parameter name for the security group ID (default: %s/security-group-id)" % PREFIX)
     p.add_argument("--max-workers", type=int, default=4, help="parallel rows (default: %(default)s)")
     args = p.parse_args(argv)
     code, results = run(args)

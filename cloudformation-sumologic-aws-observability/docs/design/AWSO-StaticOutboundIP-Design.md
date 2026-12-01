@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Implemented, pending AWS integration tests (11.3 to 11.6) |
+| Status | Implemented, pending AWS integration tests (11.3 to 11.6). Helper Lambda changes for configurable SSM names are still to do (see 6.7) |
 | Applies to | AWS Observability (AWSO) CloudFormation v3.1.0 |
 | Components | `static_outbound_ip.template.yaml` (new), `resources.template.yaml`, `sumologic_observability.master.template.yaml`, `sumologic_observability.mp.yaml`, `sumologic-app-utils` Lambda, `scripts/StaticIpSsmInputsPopulate.py` (new) |
 
@@ -49,7 +49,7 @@ During deployment, the `LambdaHelper` Lambda calls Sumo Logic APIs to create Fie
 ```
 **Customer flow**
 1. Deploy `static_outbound_ip.template.yaml`.
-2. Add the `NatPublicIp` output to the Sumo Logic API allowlist.
+2. Add the IP shown in the `SSMNatPublicIpParameter` output to the Sumo Logic API allowlist.
 3. Deploy or upgrade AWSO. It detects the SSM values and attaches its Lambdas to the VPC.
 
 ### 4.1 Deployment flows
@@ -78,9 +78,9 @@ During deployment, the `LambdaHelper` Lambda calls Sumo Logic APIs to create Fie
 │                                                                              │
 │   Writes SSM /sumologic/awso/network/{private-subnet-ids, security-group-id, │
 │                                       vpc-id}, then nat-public-ip (last)     │
-│   Output: NatPublicIp                                                        │
+│   Outputs: SSM parameter name and value pairs (incl. nat-public-ip)          │
 └──────────────────────────────────────┬───────────────────────────────────────┘
-                                       │ 2. NatPublicIp
+                                       │ 2. nat-public-ip value
                                        ▼
                          Customer adds the IP to the Sumo Logic API allowlist
                                        │
@@ -93,7 +93,7 @@ During deployment, the `LambdaHelper` Lambda calls Sumo Logic APIs to create Fie
 │     all present            ─▶ validate subnets + SG against vpc-id           │
 │                               ─▶ LambdaHelper(+Alias) get VpcConfig          │
 │     nat-public-ip present, others missing ─▶ fail: incomplete configuration  │
-│   Output: SumoAPIOutboundIP                                                  │
+│   Outputs: LambdaVpcAttached, LambdaSubnetIds                                │
 └──────────────────────────────────────┬───────────────────────────────────────┘
                                        ▼
         Lambda ─▶ private subnet ─▶ NAT GW (EIP) ─▶ IGW ─▶ Sumo Logic API (allowlisted IP)
@@ -119,9 +119,9 @@ A StackSet cannot take a different parameter value per account and region withou
                                                          ▼
           Each instance runs the single-account flow A on its own account and region:
           read SSM inputs ─▶ validate ─▶ create what is missing ─▶ write SSM outputs
-          Each instance has its own NatPublicIp
+          Each instance has its own nat-public-ip value
                                                          │
- Step 2: collect every instance's NatPublicIp output     │
+ Step 2: collect every instance's nat-public-ip output   │
          and add all of them to the Sumo Logic API allowlist
                                                          │
  Step 3: wait until the network StackSet operation has finished on all instances
@@ -154,7 +154,7 @@ A StackSet cannot take a different parameter value per account and region withou
 
 ### 6.1 `static_outbound_ip.template.yaml` (new, standalone)
 
-**Parameters** (the SSM path is fixed in a `StaticOutboundIP` mapping, there is no prefix parameter)
+**Parameters** (the SSM names are parameters too, see "SSM parameter names" below)
 | Param | Default | Notes |
 |---|---|---|
 | `Section1aNetworkOption` | `NewVPC` | `NewVPC` \| `ExistingVPC` |
@@ -230,7 +230,19 @@ All four are checked before any is written. An existing `nat-public-ip` is remov
 | `nat-public-ip` | String | `NatEIP`, `ElasticIPLookup.PublicIp`, or `VPCNetworkSetup.NatPublicIp` |
 | `vpc-id` | String | The VPC that was created or provided |
 
-**Outputs:** `VpcId`, `PrivateSubnetIds`, `SecurityGroupId` and `NatPublicIp` ("Add this IP to the Sumo Logic API allowlist"). For `ExistingVPC` they come from `VPCNetworkSetup`.
+**Outputs:** only the four SSM outputs, each as `<ssm parameter name> - <value>`: `SSMVpcIdParameter`, `SSMPrivateSubnetIdsParameter`, `SSMSecurityGroupIdParameter` and `SSMNatPublicIpParameter` (the value to add to the Sumo Logic API allowlist). For `ExistingVPC` the values come from `VPCNetworkSetup`. The plain `VpcId`, `PrivateSubnetIds`, `SecurityGroupId` and `NatPublicIp` outputs were removed.
+
+**SSM parameter names.** Five full-name parameters, each defaulting to the old fixed path, so customers using the defaults see no change:
+
+| Parameter | Default | Input (ExistingVPC) | Output |
+|---|---|---|---|
+| `Section4aVpcIdSSMParameter` | `/sumologic/awso/network/vpc-id` | yes | yes |
+| `Section4bPrivateSubnetIdsSSMParameter` | `/sumologic/awso/network/private-subnet-ids` | yes | yes |
+| `Section4cSecurityGroupIdSSMParameter` | `/sumologic/awso/network/security-group-id` | yes | yes |
+| `Section4dElasticIPAllocationIdSSMParameter` | `/sumologic/awso/network/elastic-ip-allocation-id` | yes | no |
+| `Section4eNatPublicIpSSMParameter` | `/sumologic/awso/network/nat-public-ip` | no | yes, written last |
+
+Each must be a full name starting with `/`, so the names do not need a shared prefix. The helper role gets one ARN per name instead of a prefix wildcard.
 
 **`LambdaSecurityGroup`** is created in the template for `NewVPC` only. For `ExistingVPC` the helper validates a supplied group or creates a tagged one, because a CloudFormation condition cannot depend on what SSM holds.
 
@@ -273,21 +285,22 @@ The physical ID is `vpcnet-<vpc-id>`, and it returns `{VpcId, SubnetIds, Securit
 
 **Master and MP templates**
 - **`StaticIpConfigLookupFunction` with the `NetworkConfigRetrieval` custom resource.** It always runs. It's inline Python, following the same pattern as `SecretsRetrievalFunction` (mp:789).
-  - **Prefix:** comes from the fixed mapping `CommonData.StaticOutboundIP.SSMPrefix` (`/sumologic/awso/network`).
-  - **Lookup:** calls `ssm:GetParameters` for all four names. Missing names come back in `InvalidParameters`; it doesn't raise an error.
-  - **Configured only when `nat-public-ip` exists.** It is written last by the network stack, and the other names may be inputs the customer published for it (6.4).
-  - **All values present:** checks the subnets and security group exist and belong to `vpc-id`, then returns the values.
-  - **`nat-public-ip` absent:** returns empty `SubnetIds` and `SecurityGroupId`, and `NatPublicIp="Not configured"`, ignoring any other names. AWSO behaves exactly as it does today.
-  - **`nat-public-ip` present but another name missing:** **fails** with "Incomplete static outbound IP configuration under <prefix>".
+  - **Names:** two optional parameters, `Section9aLambdaSubnetIdsSSMParameter` (default `/sumologic/awso/network/private-subnet-ids`) and `Section9bLambdaSecurityGroupIdSSMParameter` (default `/sumologic/awso/network/security-group-id`). They must match the names the network stack wrote. The `CommonData.StaticOutboundIP` mapping was removed.
+  - **Lookup:** calls `ssm:GetParameters` for the two names. Missing names come back in `InvalidParameters`; it doesn't raise an error. Only the subnet IDs and the security group are needed for `VpcConfig`, so `vpc-id` and `nat-public-ip` are not read.
+  - **Neither exists:** returns empty `SubnetIds` and `SecurityGroupId` and `VpcAttached="No"`. AWSO behaves exactly as it does today.
+  - **Both exist:** checks that every subnet exists and all are in one VPC, and that the security group is in that same VPC, then returns the values with `VpcAttached="Yes"`.
+  - **Only one exists:** **fails** naming the missing SSM parameter.
+  - **Same name for both:** fails.
+  - **Ordering:** AWSO attaches as soon as both parameters exist, whether or not the NAT IP is on the allowlist yet. Add the IP to the allowlist before deploying AWSO.
   - **Re-run triggers:** CloudFormation only re-invokes a custom resource when its properties change, so the resource carries two changing properties. `TemplateVersion` (the MPS3KeyPrefix mapping) makes every upgrade look the values up again. `ParametersHash` is a Base64 hash of the AWSO parameters (the same set as `PrimerInvoke`'s `ToUpdate`, without credentials), so any parameter update looks them up again too. There is no extra user-facing parameter. CloudFormation rejects an update with no changes, so a customer who adds the network stack later updates AWSO with any parameter change, or upgrades.
   - **Role:**
-    - `ssm:GetParameters` on `arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/sumologic/awso/network/*`
+    - `ssm:GetParameters` on the two exact parameter ARNs built from the two name parameters
     - `ec2:DescribeSubnets` and `ec2:DescribeSecurityGroups`
     - logs
 - **`CreateCommonResources` parameters:**
   - `LambdaSubnetIds: !GetAtt NetworkConfigRetrieval.SubnetIds`
   - `LambdaSecurityGroupIds: !GetAtt NetworkConfigRetrieval.SecurityGroupId`
-- **Output:** `SumoAPIOutboundIP`.
+- **Outputs:** `LambdaVpcAttached` (Yes or No) and `LambdaSubnetIds`. `SumoAPIOutboundIP` was removed, AWSO no longer reads the NAT IP.
 - **Not used:** `{{resolve:ssm}}` and `AWS::SSM::Parameter::Value<>`. CloudFormation resolves them even when the parameter is missing, which breaks the default path.
 
 **`resources.template.yaml`**
@@ -469,3 +482,8 @@ Deploy traffic to the Sumo API is small, so the hourly NAT charge is most of the
 - Should multi-AZ NAT be an option, or is it future work?
 - Should the network stack also support the Terraform AWSO path, using the same SSM contract?
 - Do we keep the "temporarily disable the allowlist" option as a documented fallback?
+
+## 6.7 Status of the configurable SSM names
+- **Done:** `static_outbound_ip.template.yaml`, the master and MP templates, the populate script options (`--vpc-id-param`, `--subnet-ids-param`, `--eip-param`, `--sg-param`), the test cases and the README.
+- **To do:** the `VPCNetworkSetup` helper in `sumologic-app-utils` (sumologic-aws-lambda repo) still reads a single `SSMPrefix`. It must read the five name properties (`VpcIdParameter`, `PrivateSubnetIdsParameter`, `SecurityGroupIdParameter`, `ElasticIPAllocationIdParameter`, `NatPublicIpParameter`) and delete the outputs under the old names when a name changes on update. `ExistingVPC` does not work until this is done and the zip is rebuilt. `NewVPC` does not use the helper for SSM and is unaffected.
+- Sections 6.2, 6.4 and 6.5 above still describe the single fixed path. Read them with the name parameters from 6.1 in mind.
