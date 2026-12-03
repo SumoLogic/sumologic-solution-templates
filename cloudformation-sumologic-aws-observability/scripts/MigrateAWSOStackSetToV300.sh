@@ -302,11 +302,15 @@ _select_instances() {
             continue
         fi
 
-        # In select mode, only SUCCEEDED stack instances are eligible — others show as Unsupported
+        # Only SUCCEEDED stack instances are eligible (both modes) — others show as Unsupported
         local inst_status
         inst_status=$( echo "$inst" | jq -r '.status // "UNKNOWN"' )
-        if [[ "$MIGRATION_MODE" == "select" && "$inst_status" != "SUCCEEDED" ]]; then
-            printf "  %-4s  %-16s  %-14s  %-12s  %s\n" "$idx" "$acct" "$region" "$inst_ver" "Unsupported"
+        if [[ "$inst_status" != "SUCCEEDED" ]]; then
+            if [[ "$MIGRATION_MODE" == "select" ]]; then
+                printf "  %-4s  %-16s  %-14s  %-12s  %s\n" "$idx" "$acct" "$region" "$inst_ver" "Unsupported"
+            else
+                printf "  %-4s  %-16s  %-14s  %s\n" "$idx" "$acct" "$region" "${inst_ver} (Unsupported)"
+            fi
             log_warn "  ${acct}/${region}: stack instance status is ${inst_status} (must be SUCCEEDED)."
             skipped_status=$(( skipped_status + 1 ))
             continue
