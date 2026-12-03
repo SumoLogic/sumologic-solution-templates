@@ -283,7 +283,7 @@ _select_instances() {
         printf "  %-4s  %-16s  %-14s  %s\n" "----" "----------------" "--------------" "---------"
     fi
 
-    local selected="[]" idx=0 skipped_v3=0 skipped_unsupported=0
+    local selected="[]" idx=0 skipped_v3=0 skipped_unsupported=0 skipped_status=0
     while IFS= read -r inst; do
         idx=$(( idx + 1 ))
         local acct region inst_ver inst_ver_minor
@@ -299,6 +299,16 @@ _select_instances() {
                 printf "  %-4s  %-16s  %-14s  %s\n" "$idx" "$acct" "$region" "${inst_ver} (Migrated)"
             fi
             skipped_v3=$(( skipped_v3 + 1 ))
+            continue
+        fi
+
+        # In select mode, only SUCCEEDED stack instances are eligible — others show as Unsupported
+        local inst_status
+        inst_status=$( echo "$inst" | jq -r '.status // "UNKNOWN"' )
+        if [[ "$MIGRATION_MODE" == "select" && "$inst_status" != "SUCCEEDED" ]]; then
+            printf "  %-4s  %-16s  %-14s  %-12s  %s\n" "$idx" "$acct" "$region" "$inst_ver" "Unsupported"
+            log_warn "  ${acct}/${region}: stack instance status is ${inst_status} (must be SUCCEEDED)."
+            skipped_status=$(( skipped_status + 1 ))
             continue
         fi
 
@@ -329,6 +339,7 @@ _select_instances() {
 
     [[ "$skipped_v3" -gt 0 ]]           && log_info "Skipped ${skipped_v3} instance(s) already at v3.x."
     [[ "$skipped_unsupported" -gt 0 ]]  && log_warn "Skipped ${skipped_unsupported} instance(s) with unsupported version."
+    [[ "$skipped_status" -gt 0 ]]        && log_warn "Skipped ${skipped_status} instance(s) not in SUCCEEDED status."
 
     local sel_count
     sel_count=$( echo "$selected" | jq 'length' )
@@ -973,6 +984,8 @@ phase_enumerate() {
         account=$( echo "$inst" | jq -r '.Account' )
         region=$(  echo "$inst" | jq -r '.Region' )
         stack_id=$( echo "$inst" | jq -r '.StackId // ""' )
+        local inst_status
+        inst_status=$( echo "$inst" | jq -r '.StackInstanceStatus.DetailedStatus // "UNKNOWN"' )
 
         # Alias placeholder — will be resolved authoritatively from describe-stacks
         # in _capture_buckets_for_account (ParameterOverrides is unreliable when
@@ -1021,8 +1034,8 @@ phase_enumerate() {
         fi
 
         INSTANCES_JSON=$( echo "$INSTANCES_JSON" | jq \
-            --arg a "$account" --arg r "$region" --arg al "$alias" --arg v "$inst_version" \
-            '. + [{"account": $a, "region": $r, "alias": $al, "version": $v}]' )
+            --arg a "$account" --arg r "$region" --arg al "$alias" --arg v "$inst_version" --arg st "$inst_status" \
+            '. + [{"account": $a, "region": $r, "alias": $al, "version": $v, "status": $st}]' )
 
         # Last alias per account wins (consistent across regions)
         ACCOUNT_ALIAS_MAP=$( echo "$ACCOUNT_ALIAS_MAP" | jq \
