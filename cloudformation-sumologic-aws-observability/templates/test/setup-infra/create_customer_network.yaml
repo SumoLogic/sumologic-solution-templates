@@ -1,0 +1,164 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Test setup. A complete network the customer already owns, VPC with an internet gateway, a public subnet, a NAT gateway with an Elastic IP, two private subnets routed to the NAT, and a security group that allows outbound tcp/443. static_outbound_ip.template.yaml (ExistingVPC) is given these IDs and has to validate them, it must not create or change anything.
+
+Parameters:
+  PublishSsmInputs:
+    Type: String
+    Description: "true - also publish the network as SSM input parameters (vpc-id, private-subnet-ids, security-group-id, elastic-ip-allocation-id) under the default /sumologic/awso/network/ names, the way a customer would for StackSets. static_outbound_ip.template.yaml then reads them with every direct input left blank. false - publish nothing, the IDs are passed directly."
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+
+Conditions:
+  publish_ssm_inputs: !Equals [!Ref PublishSsmInputs, "true"]
+
+Mappings:
+  Cidr:
+    Vpc: {Block: 10.241.0.0/24}
+    Public: {Block: 10.241.0.0/28}
+    PrivateA: {Block: 10.241.0.16/28}
+    PrivateB: {Block: 10.241.0.32/28}
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !FindInMap [Cidr, Vpc, Block]
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: sumologic-awso-test-customer-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !FindInMap [Cidr, Public, Block]
+      AvailabilityZone: !Select [0, !GetAZs '']
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    DependsOn: PublicRoute
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !FindInMap [Cidr, PrivateA, Block]
+      AvailabilityZone: !Select [0, !GetAZs '']
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !FindInMap [Cidr, PrivateB, Block]
+      AvailabilityZone: !Select [1, !GetAZs '']
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Test setup. Outbound HTTPS only, for the AWS Observability Lambda functions.
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  # nat-public-ip is not published here, it is the output of static_outbound_ip.template.yaml.
+  SsmVpcId:
+    Type: AWS::SSM::Parameter
+    Condition: publish_ssm_inputs
+    Properties:
+      Name: /sumologic/awso/network/vpc-id
+      Type: String
+      Value: !Ref Vpc
+  SsmPrivateSubnetIds:
+    Type: AWS::SSM::Parameter
+    Condition: publish_ssm_inputs
+    Properties:
+      Name: /sumologic/awso/network/private-subnet-ids
+      Type: StringList
+      Value: !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+  SsmSecurityGroupId:
+    Type: AWS::SSM::Parameter
+    Condition: publish_ssm_inputs
+    Properties:
+      Name: /sumologic/awso/network/security-group-id
+      Type: String
+      Value: !Ref LambdaSecurityGroup
+  SsmElasticIpAllocationId:
+    Type: AWS::SSM::Parameter
+    Condition: publish_ssm_inputs
+    Properties:
+      Name: /sumologic/awso/network/elastic-ip-allocation-id
+      Type: String
+      Value: !GetAtt NatEip.AllocationId
+
+Outputs:
+  CustomerVpcId:
+    Value: !Ref Vpc
+  CustomerPrivateSubnetIds:
+    Description: Comma separated private subnet IDs.
+    Value: !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+  CustomerSecurityGroupId:
+    Value: !Ref LambdaSecurityGroup
+  CustomerNatAllocationId:
+    Description: Allocation ID of the Elastic IP of the customer's NAT gateway.
+    Value: !GetAtt NatEip.AllocationId
+  CustomerNatPublicIp:
+    Description: The public IP of the customer's own NAT gateway, the static IP AWSO calls Sumo Logic from.
+    Value: !Ref NatEip

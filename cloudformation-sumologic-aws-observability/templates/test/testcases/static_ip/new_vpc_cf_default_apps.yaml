@@ -1,0 +1,112 @@
+---
+Global:
+  TemplatePath: "https://sumologic-appdev-aws-sam-apps.s3.amazonaws.com/aws-observability-versions/v3.1.0/templates/sumologic_observability.master.template.yaml"
+  StackName: AWSO
+  ParallelTestsRun: 1
+  GlobalParameters:
+    Default:
+      Section1eSumoLogicResourceRemoveOnDeleteStack: 'true'
+      Section2aAccountAlias: 'infrat9'
+TestCase:
+  TestName: newVpcCfDefaultApps
+  Regions: '${SUMO_REGIONS}'
+  Skip: false
+  # Installing the apps is the biggest burst of Sumo Logic API calls AWSO makes (apps, dashboards, the Explorer view).
+  # apps.template.yaml uses the parent's LambdaHelper as the ServiceToken of every app resource, and LambdaHelper is
+  # attached to the VPC, so with the allowlist on this shows the NAT IP is enough for the whole solution and not only
+  # for the collector and sources. The app stacks only install on a paid org (PaidAccountCheck), same as
+  # common/only_apps_install.yaml, on a trial org the sumoAppStacks assertions fail.
+  PreRequisitesInfra:
+    - Name: CreateStaticOutboundIpNetwork
+      CFNTemplateURL: "https://sumologic-appdev-aws-sam-apps.s3.amazonaws.com/aws-observability-versions/v3.1.0/templates/static_outbound_ip.template.yaml"
+    - Name: AllowlistStaticOutboundIp
+      DependsOn: CreateStaticOutboundIpNetwork
+      CFNTemplateURL: "test/setup-infra/create_sumo_service_allowlist.yaml"
+      CFNParameters:
+        SumoLogicDeployment: '${SUMO_DEPLOYMENT}'
+        SumoLogicAccessID: '${SUMO_ACCESS_ID}'
+        SumoLogicAccessKey: '${SUMO_ACCESS_KEY}'
+  Parameters:
+    Values:
+      Section1aSumoLogicDeployment: '${SUMO_DEPLOYMENT}'
+      Section1bSumoLogicAccessID: '${SUMO_ACCESS_ID}'
+      Section1cSumoLogicAccessKey: '${SUMO_ACCESS_KEY}'
+      Section1dSumoLogicOrganizationId: '${SUMO_ORG_ID}'
+      Section1fSumoLogicSendTelemetry: 'false'
+      Section2aAccountAlias: 'infrat9'
+      Section2bAccountAliasMappingS3URL: ''
+      Section3aInstallObservabilityApps: 'Yes'
+      Section4aCreateMetricsSourceOptions: 'Kinesis Firehose Metrics Source'
+      Section5aAutoEnableS3LogsALBResourcesOptions: 'None'
+      Section5bALBCreateLogSource: 'No'
+      Section6aCreateCloudTrailLogSource: 'Yes'
+      Section7aCreateCloudWatchLogsSourceOptions: 'None'
+      Section8aAutoEnableS3LogsELBResourcesOptions: 'None'
+      Section8bELBCreateLogSource: 'No'
+  AssertionsSkip: false
+  Assertions:
+    - AssertType: ResourceExistence
+      Skip: false
+      Assert:
+        Resources:
+          - StaticIpConfigLookupFunction
+          - NetworkConfigRetrieval
+          - CreateCommonResources
+          - CreateCommonResources.LambdaHelper
+          - CreateCommonResources.LambdaHelperAlias
+          - CreateCommonResources.AccountCheck
+          - CreateCommonResources.SumoLogicHostedCollector
+          - CreateCommonResources.CloudTrailSource
+          - CreateCommonResources.KinesisFirehoseMetricsSource
+          - sumoAppStacks
+          - sumoAppStacks.SumoAppAmazonECS
+          - sumoAppStacks.SumoAppAmazonECSWithCI
+          - sumoAppStacks.SumoAppAmazonElastiCache
+          - sumoAppStacks.SumoAppAmazonOverview
+          - sumoAppStacks.SumoAppAmazonRDS
+          - sumoAppStacks.SumoAppAmazonSNS
+          - sumoAppStacks.SumoAppAmazonSQS
+          - sumoAppStacks.SumoAppAWSAPIGateway
+          - sumoAppStacks.SumoAppAWSApplicationLoadBalancer
+          - sumoAppStacks.SumoAppAWSClassicLoadBalancer
+          - sumoAppStacks.SumoAppAWSDynamoDB
+          - sumoAppStacks.SumoAppAWSEC2
+          - sumoAppStacks.SumoAppAWSLambda
+          - sumoAppStacks.SumoAppAWSNetworkLoadBalancer
+          - sumoAppStacks.SumoAppHostMetricsEC2
+          - sumoAppStacks.CreateSumoLogicAWSExplorerView
+    - AssertType: OutputsCheck
+      Skip: false
+      Assert:
+        Outputs:
+          - LambdaVpcAttached
+          - LambdaSubnetIds
+          - CreateCommonResources.LambdaHelperARN
+          - CreateCommonResources.EnterpriseCheck
+          - CreateCommonResources.PaidAccountCheck
+          - CreateCommonResources.Namespaces
+          - CreateCommonResources.LambdaRoleARN
+          - CreateCommonResources.CollectorName
+          - CreateCommonResources.BucketName
+          - CreateCommonResources.AccountAlias
+    - AssertType: ParameterCheck
+      Skip: false
+      Assert:
+        CreateCommonResources:
+          AccountAlias: "infrat9"
+          # Not empty, so this fails when the Lambda functions are not attached to the VPC (a blank expected value
+          # always passes).
+          LambdaSubnetIds: "subnet-"
+          LambdaSecurityGroupIds: "sg-"
+    - AssertType: SumoSourceExistenceValidation
+      Skip: false
+      Assert:
+        AccessId: "${SUMO_ACCESS_ID}"
+        AccessKey: "${SUMO_ACCESS_KEY}"
+        Deployment: "${SUMO_DEPLOYMENT}"
+    - AssertType: SumoAppInstallationValidation
+      Skip: false
+      Assert:
+        AccessId: "${SUMO_ACCESS_ID}"
+        AccessKey: "${SUMO_ACCESS_KEY}"
+        Deployment: "${SUMO_DEPLOYMENT}"

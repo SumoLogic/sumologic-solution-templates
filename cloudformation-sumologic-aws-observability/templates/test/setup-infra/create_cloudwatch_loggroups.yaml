@@ -14,6 +14,20 @@ Parameters:
     Default: "production"
     Description: Tag value for log groups (matches Section7eAutoSubscribeLogGroupByTags)
 
+  CreateTagTestGroups:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: >
+      true - also create three log groups for the tag add / remove tests of the log group connector. They are outside
+      the default name pattern, so only their tags decide whether the connector subscribes them. The three groups
+      above all carry CreatedBy=sumocfntester, and one matching tag is enough, so they cannot show tag matching.
+
+Conditions:
+  tag_test_groups: !Equals [!Ref CreateTagTestGroups, "true"]
+
 Resources:
   LogGroupByPattern:
     Type: AWS::Logs::LogGroup
@@ -46,6 +60,49 @@ Resources:
         - Key: CreatedBy
           Value: sumocfntester
 
+  # Tag test groups. Names do not match the default pattern \/aws\/(lambda|apigateway|rds).
+  # Only an Owner tag: the Environment=production filter does not match, so the connector must leave it alone.
+  LogGroupTagNoMatch:
+    Type: AWS::Logs::LogGroup
+    Condition: tag_test_groups
+    Properties:
+      LogGroupName: !Sub "/aws/${AWS::StackName}-tagnomatch-test"
+      RetentionInDays: 1
+      Tags:
+        - Key: Owner
+          Value: other
+
+  # No tags at all. Not subscribed until change_loggroup_tags.yaml adds the matching tag.
+  LogGroupTagLater:
+    Type: AWS::Logs::LogGroup
+    Condition: tag_test_groups
+    Properties:
+      LogGroupName: !Sub "/aws/${AWS::StackName}-taglater-test"
+      RetentionInDays: 1
+
+  # Only the matching tag. Subscribed at first, unsubscribed once change_loggroup_tags.yaml removes the tag.
+  LogGroupTagRemoved:
+    Type: AWS::Logs::LogGroup
+    Condition: tag_test_groups
+    Properties:
+      LogGroupName: !Sub "/aws/${AWS::StackName}-tagremoved-test"
+      RetentionInDays: 1
+      Tags:
+        - Key: !Ref TagKey
+          Value: !Ref TagValue
+
+  # Twin of LogGroupTagRemoved: same single matching tag, never untagged. Subscribed by the stack, so a test that finds
+  # LogGroupTagRemoved unsubscribed and this one still subscribed knows the removal is what unsubscribed it.
+  LogGroupTagKept:
+    Type: AWS::Logs::LogGroup
+    Condition: tag_test_groups
+    Properties:
+      LogGroupName: !Sub "/aws/${AWS::StackName}-tagkept-test"
+      RetentionInDays: 1
+      Tags:
+        - Key: !Ref TagKey
+          Value: !Ref TagValue
+
 Outputs:
   LogGroupByPatternName:
     Value: !Ref LogGroupByPattern
@@ -59,3 +116,27 @@ Outputs:
     Value: !GetAtt LogGroupByTags.Arn
   LogGroupBothArn:
     Value: !GetAtt LogGroupBoth.Arn
+  LogGroupTagNoMatchName:
+    Condition: tag_test_groups
+    Value: !Ref LogGroupTagNoMatch
+  LogGroupTagNoMatchArn:
+    Condition: tag_test_groups
+    Value: !GetAtt LogGroupTagNoMatch.Arn
+  LogGroupTagLaterName:
+    Condition: tag_test_groups
+    Value: !Ref LogGroupTagLater
+  LogGroupTagLaterArn:
+    Condition: tag_test_groups
+    Value: !GetAtt LogGroupTagLater.Arn
+  LogGroupTagRemovedName:
+    Condition: tag_test_groups
+    Value: !Ref LogGroupTagRemoved
+  LogGroupTagRemovedArn:
+    Condition: tag_test_groups
+    Value: !GetAtt LogGroupTagRemoved.Arn
+  LogGroupTagKeptName:
+    Condition: tag_test_groups
+    Value: !Ref LogGroupTagKept
+  LogGroupTagKeptArn:
+    Condition: tag_test_groups
+    Value: !GetAtt LogGroupTagKept.Arn

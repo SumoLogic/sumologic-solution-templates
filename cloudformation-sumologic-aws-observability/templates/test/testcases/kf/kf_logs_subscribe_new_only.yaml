@@ -11,9 +11,7 @@ TestCase:
   TestName: kfLogsSubscribeNewOnly
   Regions: '${SUMO_REGIONS}'
   Skip: false
-
   # No PreRequisitesInfra — auto-enable and auto-subscribe are "New" only
-
   PostRequisitesInfra:
     - Name: CreateALBInfra
       CFNTemplateURL: "test/setup-infra/create_alb_infra.yaml"
@@ -34,6 +32,8 @@ TestCase:
     - Name: CreateCWLogGroups
       CFNTemplateURL: "test/setup-infra/create_cloudwatch_loggroups.yaml"
       WaitSeconds:
+      CFNParameters:
+        CreateTagTestGroups: 'true'
       ImpactedParametersPath:
         LogGroupByPatternName:
           - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NewLogGroups#0'].Name"
@@ -47,6 +47,37 @@ TestCase:
           - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NewLogGroups#2'].Name"
         LogGroupBothArn:
           - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NewLogGroups#2'].Arn"
+        # Created after the stack, so the connector sees CreateLogGroup events. TagNoMatch has only an Owner tag and
+        # TagLater has no tag, neither matches Section7e. TagKept and TagRemoved are created with the matching tag.
+        LogGroupTagNoMatchName:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NotSubscribedLogGroups#0'].Name"
+        LogGroupTagNoMatchArn:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NotSubscribedLogGroups#0'].Arn"
+        LogGroupTagLaterName:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NotSubscribedLogGroups#1'].Name"
+        LogGroupTagLaterArn:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NotSubscribedLogGroups#1'].Arn"
+        LogGroupTagRemovedName:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NotSubscribedLogGroups#2'].Name"
+        LogGroupTagRemovedArn:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NotSubscribedLogGroups#2'].Arn"
+        LogGroupTagKeptName:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NewLogGroups#3'].Name"
+        LogGroupTagKeptArn:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NewLogGroups#3'].Arn"
+    # The connector subscribed LogGroupTagRemoved when it was created with the matching tag. Removing that only tag makes
+    # it unsubscribe (UntagResource). WaitSeconds gives CloudTrail -> EventBridge -> the connector time. This step comes
+    # after CreateCWLogGroups: named steps without DependsOn all run in the same wave, in parallel, so without this the
+    # log group name is not exported yet and '${LogGroupTagRemovedName}' is passed as a literal.
+    - Name: UntagLogGroupRemoved
+      DependsOn: CreateCWLogGroups
+      CFNTemplateURL: "test/setup-infra/change_loggroup_tags.yaml"
+      WaitSeconds: 90
+      CFNParameters:
+        LogGroupName: '${LogGroupTagRemovedName}'
+        TagKey: 'Environment'
+        TagValue: 'production'
+        Action: 'Remove'
 
   Parameters:
     Values:
@@ -60,7 +91,10 @@ TestCase:
       Section4aCreateMetricsSourceOptions: 'Kinesis Firehose Metrics Source'
       Section5aAutoEnableS3LogsALBResourcesOptions: 'New'
       Section5bALBCreateLogSource: 'Yes'
-      Section6aCreateCloudTrailLogSource: 'No'
+      # On so the account has a CloudTrail trail. The log group connector and the ALB/ELB auto-enable get their
+      # CreateLogGroup, TagResource and UntagResource events from CloudTrail through EventBridge, without a trail
+      # none of the New paths fire.
+      Section6aCreateCloudTrailLogSource: 'Yes'
       Section7aCreateCloudWatchLogsSourceOptions: 'Kinesis Firehose Log Source'
       Section7cAutoSubscribeLogGroupsOptions: 'New'
       Section7eAutoSubscribeLogGroupByTags: 'Environment=production,CreatedBy=sumocfntester'
@@ -85,6 +119,11 @@ TestCase:
           - CreateCommonResources.ALBBucketPolicy
           - CreateCommonResources.ELBBucketPolicy
           - CreateCommonResources.CommonSNSpolicy
+          - CreateCommonResources.CommonCloudTrail
+          - CreateCommonResources.CloudTrailBucketPolicy
+          - CreateCommonResources.SumoLogicCloudTrailS3Policy
+          - CreateCommonResources.CloudTrailSource
+          - CreateCommonResources.CloudTrailSNSSubscription
           - CreateCommonResources.SumoLogicSourceRole
           - CreateCommonResources.SumoLogicHostedCollector
           - CreateCommonResources.LambdaToDecideCWMetricsSources
@@ -183,7 +222,12 @@ TestCase:
           ELBS3LogsBucketName: ""
           ELBLogsSourceName: "classic-lb-logs-<REGION>"
           ELBLogsSourceCategory: "aws/observability/clb/logs"
-          CreateCloudTrailLogSource: 'No'
+          CreateCloudTrailLogSource: 'Yes'
+          CreateCloudTrailBucket: 'Yes'
+          CloudTrailLogsBucketName: ""
+          CloudTrailBucketPathExpression: '/CloudTrail/<REGION>/*'
+          CloudTrailLogsSourceName: "cloudtrail-logs-<REGION>"
+          CloudTrailLogsSourceCategory: "aws/observability/cloudtrail/logs"
           CreateCloudWatchLogSource: 'No'
           CloudWatchLogsSourceName: "cloudwatch-logs-<REGION>"
           CreateKinesisFirehoseLogSource: 'Yes'
@@ -243,6 +287,8 @@ TestCase:
           S3LogCheckTimeoutSeconds: 600
         CloudWatchLogGroups:
           ExpectedDestinationArn: ""
+          # The filter the log group connector creates, so some other subscription filter cannot satisfy the check.
+          ExpectedFilterName: "SumoLGLBDFilter"
           LogEventCount: 10
           NewLogGroups:
             - Name: ""
@@ -254,6 +300,23 @@ TestCase:
             - Name: ""
               Arn: ""
               Type: "Both"
+            # Created with only the matching tag and never untagged. Subscribed on CreateLogGroup, and the twin of the
+            # untagged group below, so that one being unsubscribed is down to the tag removal.
+            - Name: ""
+              Arn: ""
+              Type: "ByTags"
+          # Must NOT carry the connector's filter: TagNoMatch (only an Owner tag) and TagLater (no tag) never matched
+          # Section7e, TagRemoved matched on creation until UntagLogGroupRemoved took its only matching tag away.
+          NotSubscribedLogGroups:
+            - Name: ""
+              Arn: ""
+              Type: "ByTags"
+            - Name: ""
+              Arn: ""
+              Type: "ByTags"
+            - Name: ""
+              Arn: ""
+              Type: "ByTags"
           SubscriptionCheckTimeoutSeconds: 240
 
     - AssertType: SumoSourceLogsValidation

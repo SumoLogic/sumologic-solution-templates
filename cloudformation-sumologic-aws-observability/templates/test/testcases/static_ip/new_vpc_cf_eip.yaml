@@ -1,0 +1,89 @@
+---
+Global:
+  TemplatePath: "https://sumologic-appdev-aws-sam-apps.s3.amazonaws.com/aws-observability-versions/v3.1.0/templates/sumologic_observability.master.template.yaml"
+  StackName: AWSO
+  ParallelTestsRun: 1
+  GlobalParameters:
+    Default:
+      Section1eSumoLogicResourceRemoveOnDeleteStack: 'true'
+      Section2aAccountAlias: 'infrat7'
+TestCase:
+  TestName: newVpcCfEip
+  Regions: '${SUMO_REGIONS}'
+  Skip: false
+  # The customer already has an Elastic IP (the one they gave Sumo Logic for the allowlist) and passes its allocation ID,
+  # so the network stack builds a new VPC around that IP instead of allocating a new one. The stack looks the IP up
+  # through the helper Lambda and writes it to SSM as the NAT public IP, which the allowlist stack then reads.
+  PreRequisitesInfra:
+    - Name: CreateElasticIp
+      CFNTemplateURL: "test/setup-infra/create_elastic_ip.yaml"
+    - Name: CreateStaticOutboundIpNetwork
+      DependsOn: CreateElasticIp
+      CFNTemplateURL: "https://sumologic-appdev-aws-sam-apps.s3.amazonaws.com/aws-observability-versions/v3.1.0/templates/static_outbound_ip.template.yaml"
+      CFNParameters:
+        Section1aNetworkOption: 'NewVPC'
+        Section1bElasticIPAllocationId: '${CustomerEipAllocationId}'
+    - Name: AllowlistStaticOutboundIp
+      DependsOn: CreateStaticOutboundIpNetwork
+      CFNTemplateURL: "test/setup-infra/create_sumo_service_allowlist.yaml"
+      CFNParameters:
+        SumoLogicDeployment: '${SUMO_DEPLOYMENT}'
+        SumoLogicAccessID: '${SUMO_ACCESS_ID}'
+        SumoLogicAccessKey: '${SUMO_ACCESS_KEY}'
+  Parameters:
+    Values:
+      Section1aSumoLogicDeployment: '${SUMO_DEPLOYMENT}'
+      Section1bSumoLogicAccessID: '${SUMO_ACCESS_ID}'
+      Section1cSumoLogicAccessKey: '${SUMO_ACCESS_KEY}'
+      Section1dSumoLogicOrganizationId: '${SUMO_ORG_ID}'
+      Section1fSumoLogicSendTelemetry: 'false'
+      Section2aAccountAlias: 'infrat7'
+      Section2bAccountAliasMappingS3URL: ''
+      Section3aInstallObservabilityApps: 'No'
+      Section4aCreateMetricsSourceOptions: 'Kinesis Firehose Metrics Source'
+      Section5aAutoEnableS3LogsALBResourcesOptions: 'None'
+      Section5bALBCreateLogSource: 'No'
+      Section6aCreateCloudTrailLogSource: 'Yes'
+      Section7aCreateCloudWatchLogsSourceOptions: 'None'
+      Section8aAutoEnableS3LogsELBResourcesOptions: 'None'
+      Section8bELBCreateLogSource: 'No'
+  AssertionsSkip: false
+  Assertions:
+    - AssertType: ResourceExistence
+      Skip: false
+      Assert:
+        Resources:
+          - StaticIpConfigLookupFunction
+          - NetworkConfigRetrieval
+          - CreateCommonResources
+          - CreateCommonResources.LambdaHelper
+          - CreateCommonResources.LambdaHelperAlias
+          - CreateCommonResources.AccountCheck
+          - CreateCommonResources.SumoLogicHostedCollector
+          - CreateCommonResources.CloudTrailSource
+          - CreateCommonResources.KinesisFirehoseMetricsSource
+    - AssertType: OutputsCheck
+      Skip: false
+      Assert:
+        Outputs:
+          - LambdaVpcAttached
+          - LambdaSubnetIds
+          - CreateCommonResources.LambdaHelperARN
+          - CreateCommonResources.CollectorName
+          - CreateCommonResources.BucketName
+          - CreateCommonResources.AccountAlias
+    - AssertType: ParameterCheck
+      Skip: false
+      Assert:
+        CreateCommonResources:
+          AccountAlias: "infrat7"
+          # Not empty, so this fails when the Lambda functions are not attached to the VPC (a blank expected value
+          # always passes).
+          LambdaSubnetIds: "subnet-"
+          LambdaSecurityGroupIds: "sg-"
+    - AssertType: SumoSourceExistenceValidation
+      Skip: false
+      Assert:
+        AccessId: "${SUMO_ACCESS_ID}"
+        AccessKey: "${SUMO_ACCESS_KEY}"
+        Deployment: "${SUMO_DEPLOYMENT}"

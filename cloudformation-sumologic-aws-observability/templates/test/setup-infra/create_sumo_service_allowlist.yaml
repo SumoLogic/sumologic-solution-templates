@@ -1,0 +1,221 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Test setup. Adds the static outbound NAT public IP (SSM parameter written by static_outbound_ip.template.yaml) to the Sumo Logic Service Allowlist and optionally enables the allowlist. The Lambda runs in the VPC of static_outbound_ip.template.yaml, so its Sumo Logic API calls leave through the allowlisted NAT IP and keep working while the allowlist is enabled. Deploy it after static_outbound_ip.template.yaml and delete it before. Used only by the static IP test cases.
+
+Parameters:
+  SumoLogicDeployment:
+    Type: String
+    Description: "Enter au, ca, ch, de, eu, esc, fed, jp, kr, us1 or us2"
+    AllowedPattern: ".+"
+  SumoLogicAccessID:
+    Type: String
+    Description: "Sumo Logic Access ID. Used for Sumo Logic API calls."
+    AllowedPattern: ".+"
+    ConstraintDescription: "Sumo Logic Access ID can not be empty."
+  SumoLogicAccessKey:
+    Type: String
+    Description: "Sumo Logic Access Key. Used for Sumo Logic API calls."
+    AllowedPattern: ".+"
+    ConstraintDescription: "Sumo Logic Access Key can not be empty."
+    NoEcho: true
+  NatPublicIpSSMParameter:
+    Type: String
+    Description: "Full SSM parameter name holding the NAT public IP. This is the SSMNatPublicIpParameter output of static_outbound_ip.template.yaml."
+    Default: "/sumologic/awso/network/nat-public-ip"
+    AllowedPattern: "^(/[A-Za-z0-9_.-]+)+$"
+  PrivateSubnetIds:
+    Type: AWS::SSM::Parameter::Value<List<String>>
+    Description: "SSM parameter name holding the private subnet IDs the Lambda is attached to. This is the SSMPrivateSubnetIdsParameter output of static_outbound_ip.template.yaml. The parameter must exist when this stack is created."
+    Default: "/sumologic/awso/network/private-subnet-ids"
+  SecurityGroupId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Description: "SSM parameter name holding the security group ID of the Lambda. This is the SSMSecurityGroupIdParameter output of static_outbound_ip.template.yaml. The parameter must exist when this stack is created."
+    Default: "/sumologic/awso/network/security-group-id"
+  EnableAllowlist:
+    Type: String
+    Description: "true - enable the Service Allowlist after adding the IP, if it is not enabled. The allowlist is turned off again on stack delete only when this stack turned it on. false - only add the IP."
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+
+  AllowlistType:
+    Type: String
+    Description: "Which allowlist is enabled and disabled: Login (logins and API access), Content (dashboard access) or Both. Used only when EnableAllowlist is true."
+    Default: "Login"
+    AllowedValues:
+      - "Login"
+      - "Content"
+      - "Both"
+
+Resources:
+  SumoServiceAllowlistRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+      Policies:
+        - PolicyName: ReadNatIpParameter
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${NatPublicIpSSMParameter}"
+
+  SumoServiceAllowlistFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: "Test only. Adds the NAT public IP to the Sumo Logic Service Allowlist, from inside the VPC so the calls leave through that IP."
+      Role: !GetAtt SumoServiceAllowlistRole.Arn
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnetIds
+        SecurityGroupIds:
+          - !Ref SecurityGroupId
+      Handler: "index.handler"
+      Runtime: "python3.14"
+      Timeout: 120
+      Code:
+        ZipFile: |
+          import base64
+          import json
+          import logging
+          import urllib.error
+          import urllib.request
+
+          import boto3
+
+          LOGGER = logging.getLogger()
+          LOGGER.setLevel(logging.INFO)
+
+
+          PROD_DEPLOYMENTS = {"au", "ca", "ch", "de", "eu", "esc", "fed", "in", "jp", "kr", "us2"}
+
+
+          def api_base(deployment):
+              d = deployment.lower()
+              if d in ("us", "us1"):
+                  return "https://api.sumologic.com"
+              if d in PROD_DEPLOYMENTS:
+                  return f"https://api.{d}.sumologic.com"
+              return f"https://{d}-api.sumologic.net"
+
+
+          def call(props, method, path, body=None):
+              token = base64.b64encode(f"{props['SumoAccessID']}:{props['SumoAccessKey']}".encode()).decode()
+              data = json.dumps(body).encode() if body is not None else None
+              request = urllib.request.Request(api_base(props["SumoDeployment"]) + "/api" + path, data=data, method=method)
+              request.add_header("Authorization", f"Basic {token}")
+              request.add_header("Content-Type", "application/json")
+              request.add_header("Accept", "application/json")
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      raw = response.read()
+              except urllib.error.HTTPError as e:
+                  raise Exception(f"{method} {path} failed: {e.code} {e.read().decode(errors='replace')}") from e
+              return json.loads(raw) if raw else {}
+
+
+          def allowlist_enabled(props):
+              return bool(call(props, "GET", "/v1/serviceAllowlist/status").get("enabled"))
+
+
+          def nat_cidr(props):
+              ip = boto3.client("ssm").get_parameter(Name=props["NatPublicIpParameter"])["Parameter"]["Value"].strip()
+              return f"{ip}/32"
+
+
+          def listed(props, cidr):
+              items = call(props, "GET", "/v1/serviceAllowlist/addresses").get("data", [])
+              return any(item.get("cidr") == cidr for item in items)
+
+
+          def create_or_update(event):
+              props = event["ResourceProperties"]
+              cidr = nat_cidr(props)
+              added_by_us = False
+              if not listed(props, cidr):
+                  call(props, "POST", "/v1/serviceAllowlist/addresses/add",
+                       {"data": [{"cidr": cidr, "description": "AWSO test automation static outbound IP"}]})
+                  added_by_us = True
+                  LOGGER.info("Added %s to the Service Allowlist.", cidr)
+              else:
+                  LOGGER.info("%s is already in the Service Allowlist.", cidr)
+              # The IP is added before the allowlist is enabled, so the calls of this stack are never blocked.
+              enabled_by_us = False
+              if props.get("EnableAllowlist") == "true" and not allowlist_enabled(props):
+                  call(props, "POST", "/v1/serviceAllowlist/enable?allowlistType=" + props["AllowlistType"])
+                  enabled_by_us = True
+                  LOGGER.info("Enabled the Service Allowlist.")
+              if event["RequestType"] == "Update":
+                  return event["PhysicalResourceId"], {"Cidr": cidr}
+              # The physical ID remembers what Delete has to undo: the CIDR, whether this stack added it, and whether
+              # this stack enabled the allowlist.
+              return f"{cidr}|{'1' if added_by_us else '0'}|{'1' if enabled_by_us else '0'}", {"Cidr": cidr}
+
+
+          def delete(event):
+              props = event["ResourceProperties"]
+              cidr, added_by_us, enabled_by_us = (event["PhysicalResourceId"].split("|") + ["0", "0"])[:3]
+              if "/" not in cidr:
+                  return  # Create failed before anything was added.
+              # Turn the allowlist off first, otherwise removing the IP could block this stack's own calls.
+              if enabled_by_us == "1":
+                  call(props, "POST", "/v1/serviceAllowlist/disable?allowlistType=" + props["AllowlistType"])
+                  LOGGER.info("Disabled the Service Allowlist.")
+              if added_by_us == "1" and listed(props, cidr):
+                  call(props, "POST", "/v1/serviceAllowlist/addresses/remove", {"data": [{"cidr": cidr}]})
+                  LOGGER.info("Removed %s from the Service Allowlist.", cidr)
+
+
+          def handler(event, context):
+              LOGGER.info("Received %s request.", event.get("RequestType"))
+              physical_id = event.get("PhysicalResourceId", "SumoServiceAllowlist")
+              try:
+                  data = {}
+                  if event["RequestType"] == "Delete":
+                      delete(event)
+                  else:
+                      physical_id, data = create_or_update(event)
+                  send_response(event, context, "SUCCESS", physical_id, data)
+              except Exception as e:  # pylint: disable=W0703
+                  LOGGER.error("Failed: %s", e)
+                  send_response(event, context, "FAILED", physical_id, {}, str(e))
+
+
+          def send_response(event, context, status, physical_id, data, reason=None):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or "See the details in CloudWatch Log Stream: " + context.log_stream_name,
+                  "PhysicalResourceId": physical_id,
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data
+              }).encode("utf-8")
+              request = urllib.request.Request(event["ResponseURL"], data=body, method="PUT")
+              request.add_header("Content-Type", "")
+              request.add_header("Content-Length", len(body))
+              urllib.request.urlopen(request, timeout=30)
+
+  SumoServiceAllowlistIP:
+    Type: Custom::SumoServiceAllowlistIP
+    Properties:
+      ServiceToken: !GetAtt SumoServiceAllowlistFunction.Arn
+      SumoDeployment: !Ref SumoLogicDeployment
+      SumoAccessID: !Ref SumoLogicAccessID
+      SumoAccessKey: !Ref SumoLogicAccessKey
+      NatPublicIpParameter: !Ref NatPublicIpSSMParameter
+      EnableAllowlist: !Ref EnableAllowlist
+      AllowlistType: !Ref AllowlistType
+
+Outputs:
+  AllowlistedCidr:
+    Description: The NAT public IP added to the Sumo Logic Service Allowlist.
+    Value: !GetAtt SumoServiceAllowlistIP.Cidr

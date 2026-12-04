@@ -8,6 +8,7 @@
 | **`kf/`** | Kinesis Firehose log source — **recommended path** | `default_param_no_alias_and_csv`, `default_param_no_cloudtrail_invalid_mapping_csv`, `default_param_no_cloudtrail_valid_mapping_csv`, `kinesis_firehose_all_sources`, `kinesis_firehose_all_sources_no_apps`, `only_cloudtrail_with_loggroup_tags`, `remove_on_delete_false`, `create_source_existing_bucket_existing_sources`, `no_metrics_source`, `kf_logs_subscribe_new_only` |
 | **`cw/`** | CloudWatch Lambda Forwarder log source — legacy | `cw_metrics_lambda_log_forwarder`, `no_cloudtrail`, `existing_cloudtrail_bucket`, `tag_filters_for_cw_metric_source_with_custom_namespaces` |
 | **`migrate/v3_0/`** | Stack migration from older AWSO versions to v3.0.0 | `v2_12_to_v3_0_all_sources`, `v2_13_to_v3_0_all_sources`, `v2_14_to_v3_0_all_sources`, `v2_15_to_v3_0_all_sources` |
+| **`static_ip/`** | Sumo Logic API allowlist — AWSO Lambda functions in a VPC behind a NAT Gateway with a static IP | `no_static_ip`, `new_vpc_cf_default`, `new_vpc_cf_eip`, `new_vpc_cf_default_apps`, `new_vpc_ssm_custom_names`, `existing_vpc_cf_ids`, `existing_vpc_ssm_vpcid_only`, `existing_vpc_ssm_all` |
 | **`upgrade_update/update/v3_0/`** | In-place stack updates on v3.0.0 — parameter changes, source type switches | `account_alias_update`, `add_apps_on_update`, `add_cloudtrail_source`, `alb_enable_mode_new_to_both`, `cw_metrics_to_kf_metrics`, `disabled_telemetry`, `enable_telemetry`, `lambda_to_kf_logs`, `namespace_update` |
 
 ---
@@ -72,11 +73,11 @@
 | Aspect | Baseline | This Test Case |
 |---|---|---|
 | **Alias** | infrat1 | infrat6 |
-| **PreRequisitesInfra** | ALB + ELB + CW LogGroups | None (auto-enable is "New") |
-| **PostRequisitesInfra** | ALB + ELB + CW LogGroups | ALB + ELB (no CW LogGroups — subscribe Existing only) |
+| **PreRequisitesInfra** | ALB + ELB + CW LogGroups | Dummy Lambda (`CreateLambdaFunction`) + CW LogGroups (`CreateTagTestGroups: 'true'`, 7 groups) |
+| **PostRequisitesInfra** | ALB + ELB + CW LogGroups | `TagLogGroupLater` (adds `Environment=production`), then `UntagLogGroupRemoved` (removes it), both `change_loggroup_tags.yaml`, `WaitSeconds: 90` |
 | **ALB Auto-Enable** | Both (2 LBs) | New (1 LB) |
 | **ELB Auto-Enable** | Both (2 LBs) | New (1 LB) |
-| **CW LogGroups** | Existing + New | Existing only (PreRequisitesInfra creates, no PostRequisites) |
+| **CW LogGroups** | Existing + New | Existing only, plus tag added and tag removed after the stack exists (see Log Group Connector Tag Scenarios) |
 | **CloudTrail** | Yes (KF source) | Yes (new source) |
 | **Metrics Source** | KinesisFirehoseMetricsSource | KinesisFirehoseMetricsSource |
 | **CW Logs Source** | KinesisFirehoseLogsSource | KinesisFirehoseLogsSource |
@@ -86,7 +87,8 @@
 | **Log Group Tags** | Not set | Environment=production,CreatedBy=sumocfntester |
 | **ALB/ELB sources** | Created new | Not created (No) |
 | **Custom namespaces** | Standard | Includes `cwgent` |
-| **Difference** | — | Tags-based subscription, Existing-only CW LogGroups, no ALB/ELB source creation |
+| **Lambda traffic** | None | The harness invokes the dummy Lambda every 30s (`Lambda.Functions` in `AWSResourceValidation`), so `AWS/Lambda` metrics and Lambda CloudTrail events exist for the queries |
+| **Difference** | — | Tags-based subscription, Existing-only CW LogGroups, tag added / tag removed scenarios, no ALB/ELB source creation |
 
 ### `all_existing_buckets`
 
@@ -441,18 +443,18 @@
 |---|---|---|
 | **Alias** | infrat1 | kfnew |
 | **PreRequisitesInfra** | ALB + ELB + CW LogGroups | None |
-| **PostRequisitesInfra** | ALB + ELB + CW LogGroups | ALB + ELB + CW LogGroups (all WaitSeconds:30) |
+| **PostRequisitesInfra** | ALB + ELB + CW LogGroups | ALB + ELB + CW LogGroups (`CreateTagTestGroups: 'true'`, 7 groups) in one wave, then `UntagLogGroupRemoved` (`DependsOn: CreateCWLogGroups`, `WaitSeconds: 90`) |
 | **ALB Auto-Enable** | Both (2 LBs) | New (1 LB) |
 | **ELB Auto-Enable** | Both (2 LBs) | New (1 LB) |
 | **CW LogGroups** | Existing + New | **New only** (Section7c=New) |
-| **CloudTrail** | Yes (KF source) | No |
+| **CloudTrail** | Yes (KF source) | **Yes** (needed: the New paths get their CreateLogGroup / TagResource / UntagResource events through CloudTrail and EventBridge) |
 | **Metrics Source** | KinesisFirehoseMetricsSource | KinesisFirehoseMetricsSource |
 | **CW Logs Source** | KinesisFirehoseLogsSource | KinesisFirehoseLogsSource |
 | **Apps** | Yes | No |
 | **Auto-Subscribe Option** | Both | **New** (UseExistingLogs=false) |
 | **Auto-Subscribe Dest** | Kinesis | Kinesis |
 | **Log Group Tags** | Not set | Environment=production,CreatedBy=sumocfntester |
-| **Difference** | — | KF mirror of `no_cloudtrail` (cw/). Section7c=New-only subscribe. No pre-existing log groups |
+| **Difference** | — | KF mirror of `no_cloudtrail` (cw/), but with a CloudTrail trail. Section7c=New-only subscribe. No pre-existing log groups, tag-created groups and a tag removal |
 
 ### `create_source_existing_bucket_existing_sources`
 
@@ -510,6 +512,102 @@ Parameter renames handled during migration (old → new): `Section9a→Section8a
 
 ---
 
+## Static IP Test Cases (`static_ip/`)
+
+> AWSO calls the Sumo Logic APIs from Lambda functions. When the org has the Service Allowlist on, those calls have to
+> come from an allowlisted IP, so the functions run in a VPC behind a NAT Gateway whose Elastic IP is the static IP.
+> `static_outbound_ip.template.yaml` builds or validates that network and writes it to SSM. AWSO reads the subnet IDs
+> and security group from SSM (`Section9a`, `Section9b`) and attaches `LambdaHelper` and `LambdaHelperAlias` to it.
+> Suite: `testsuites/static_ip_testsuite.yaml`. Run one case at a time, they share SSM names and an org-wide allowlist.
+
+**Pre-requisites used by these cases (`setup-infra/`)**
+
+| Template | What it does |
+|---|---|
+| `create_vpc_with_ssm_input.yaml` | A bare VPC (no IGW, NAT or subnets) and its `/sumologic/awso/network/vpc-id` input |
+| `create_customer_network.yaml` | A complete customer network: VPC, IGW, NAT, two private subnets, security group (outbound 443). `PublishSsmInputs: 'true'` also publishes `vpc-id`, `private-subnet-ids`, `security-group-id`, `elastic-ip-allocation-id` as SSM inputs |
+| `create_elastic_ip.yaml` | An unattached Elastic IP the customer allocated |
+| `create_sumo_service_allowlist.yaml` | Lambda in the VPC that adds the NAT IP to the Sumo Service Allowlist and enables it (`allowlistType`, default `Login`), and disables and removes it on delete. Runs inside the VPC so its calls leave through the NAT IP |
+
+Pre-requisites deploy in the order `DependsOn` gives. Cleanup deletes AWSO first, then the pre-requisites in reverse
+dependency order (allowlist stack before the network stack).
+
+| Test Case | Alias | Network | Network input option | What It Tests |
+|---|---|---|---|---|
+| `no_static_ip` | infrat5 | None | — | No network SSM parameters: AWSO runs unchanged, Lambda functions stay outside a VPC |
+| `new_vpc_cf_default` | infrat5 | `NewVPC` | defaults | AWSO picks the new VPC up from SSM and attaches to it. Light: all sources off |
+| `new_vpc_cf_eip` | infrat7 | `NewVPC` | 3 (`Section1b` Elastic IP) | Customer's own Elastic IP used for the NAT (helper EIP lookup path) |
+| `new_vpc_cf_default_apps` | infrat9 | `NewVPC` | defaults | Apps install (largest burst of Sumo API calls) works from the NAT IP |
+| `new_vpc_ssm_custom_names` | infrat11 | `NewVPC` | 4 (names under `/sumologic/awso/test/network/`) | Non-default SSM names through the network stack, the allowlist stack and AWSO `Section9a/9b` |
+| `existing_vpc_cf_ids` | infrat8 | `ExistingVPC`, complete network | 3 alone (`Section3a/b/c`) | Helper validates the given VPC, subnets and security group and creates nothing |
+| `existing_vpc_ssm_vpcid_only` | infrat6 | `ExistingVPC` on a bare VPC | 4 in part (only `vpc-id` in SSM) | Helper builds IGW, public subnet, EIP, NAT, private subnets, security group. AWSO makes real Sumo calls through the NAT with the allowlist on |
+| `existing_vpc_ssm_all` | infrat10 | `ExistingVPC`, complete network | 4 alone (all inputs in SSM, `Section3*` blank) | Helper reads every input from SSM, creates nothing, writes `nat-public-ip` |
+
+The network template has two input groups, `3. Existing VPC Configuration` (direct IDs) and `4. SSM Parameter Names`.
+Per value, a direct input wins, otherwise the SSM parameter is read, otherwise the helper discovers or creates it, so the
+options can be mixed. These cases test each option on its own and do not test a mix.
+
+**What is asserted:** `ResourceExistence` and `OutputsCheck` (`LambdaVpcAttached`, `LambdaSubnetIds`), `ParameterCheck` on
+`CreateCommonResources` (`LambdaSubnetIds: "subnet-"`, `LambdaSecurityGroupIds: "sg-"` — non-empty on purpose, `ParameterCheck`
+passes for any value when the expected one is blank) and `SumoSourceExistenceValidation`. `new_vpc_cf_default_apps` also runs
+`SumoAppInstallationValidation`. Nothing checks SSM values or EC2 state directly.
+
+**Not covered:** negative cases (the harness records any failed deploy as an error, there is no expected-failure support), a
+mix of options 3 and 4, and update scenarios (turning static IP on for an existing stack).
+
+**Network-only cases:** none. Earlier `network_new_vpc` and `network_existing_vpc_ssm` deployed only
+`static_outbound_ip.template.yaml`, with no AWSO. They were removed from the suite and the folder. Every network
+path (`NewVPC`, `ExistingVPC`, direct IDs, SSM names) is now exercised through an AWSO case, so a network failure shows
+up as a failed pre-requisite stack of that case.
+
+---
+
+## Log Group Connector Tag Scenarios (tag_fixes_log_connector, connector v1.0.17)
+
+> The log group connector Lambda (`helper/LambdaFuncs/loggroup-lambda-connector/v1.0.17/`, source in the `sumologic-aws-lambda`
+> repo) subscribes a log group when a tag matching `Section7eAutoSubscribeLogGroupByTags` is **added** after the group exists
+> (`TagResource` / `TagLogGroup`) and removes its `SumoLGLBDFilter` filter when the last matching tag is **removed**
+> (`UntagResource` / `UntagLogGroup`). These events reach the Lambda through CloudTrail and EventBridge. Matching is **any one**
+> `Key=Value` pair (not all), case sensitive, and a name-pattern match keeps the subscription. These scenarios are added to two
+> existing cases and are switched on with `CreateTagTestGroups: 'true'` in `setup-infra/create_cloudwatch_loggroups.yaml`
+> (default `false`, every other case is unchanged).
+>
+> **The account needs a CloudTrail trail.** The connector gets `CreateLogGroup`, `TagResource` and `UntagResource` only through
+> CloudTrail and EventBridge. Both cases create the AWSO trail (`Section6aCreateCloudTrailLogSource: 'Yes'`). With `'No'`
+> (as `cw/no_cloudtrail` has it) no event reaches the connector and the New-group subscriptions never happen.
+
+| Case | Section7c | Scenario | Expected |
+|---|---|---|---|
+| `kf/only_cloudtrail_with_loggroup_tags` | Existing | Group with only `Owner=other` (`TagNoMatch`) | not subscribed, the scan of existing groups skips it |
+| | | Group with no tag, then `Environment=production` added (`TagLater`) | subscribed after the tag is added |
+| | | Group with only the matching tag, then the tag removed (`TagRemoved`) | not subscribed after the removal |
+| | | Twin with only the matching tag, never untagged (`TagKept`) | still subscribed, so the removal is what unsubscribed `TagRemoved` |
+| `kf/kf_logs_subscribe_new_only` | New | Group created after the stack with only `Owner=other` (`TagNoMatch`) or no tag (`TagLater`) | not subscribed |
+| | | Group created after the stack with the matching tag (`TagKept`, `TagRemoved`) | subscribed on `CreateLogGroup` |
+| | | Matching tag then removed from `TagRemoved` | `TagRemoved` not subscribed, `TagKept` still subscribed |
+
+**New in the test tooling**
+- `setup-infra/change_loggroup_tags.yaml` adds or removes one tag with `TagResource` / `UntagResource`, used as a
+  `PostRequisitesInfra` step with `WaitSeconds: 90` for the CloudTrail and EventBridge delay.
+- **Step order:** post-requisite steps that have a `Name` and no `DependsOn` run in parallel. A step that needs an output of
+  another step (here the log group name, passed as `${LogGroupTagRemovedName}`) must say `DependsOn`, otherwise the literal
+  `${...}` is passed. `UntagLogGroupRemoved` depends on `CreateCWLogGroups` in `kf_logs_subscribe_new_only` and on
+  `TagLogGroupLater` in `only_cloudtrail_with_loggroup_tags`.
+- `only_cloudtrail_with_loggroup_tags` also lists its dummy Lambda under `Lambda.Functions` so the harness keeps invoking it.
+- `CloudWatchLogGroups` assertion (`AWSResourceValidation`): `NotSubscribedLogGroups` (list of `Name`, `Arn`, `Type`) passes when
+  the connector's filter is absent, and `ExpectedFilterName` makes the subscribed check require that filter name. The filter
+  must be named `SumoLGLBDFilter` and point at this stack's destination to count, other filters are ignored.
+
+**Why a twin group:** assertions run once, after the post-requisites, so "not subscribed" alone cannot tell "never
+subscribed" from "unsubscribed". `TagKept` has the same setup as `TagRemoved` and is never untagged.
+
+**Not covered here** (see the connector's Node unit tests in `sumologic-aws-lambda/loggroup-lambda-connector/test/`):
+matching on one of several tags, case sensitivity, a tag value that contains `=`, an empty `Section7e`, keeping a name-matched
+subscription, a log group that already has two other subscription filters, the Lambda forwarder destination (the destination
+ARN is not checked for it), and changing `Section7e` on an existing stack (groups that no longer match are not unsubscribed).
+
+---
+
 ## SourceQueryFilters by Test Case
 
 | Test Case | CloudtrailSourceQueries | Metrics Queries | CW Logs Queries |
@@ -518,7 +616,7 @@ Parameter renames handled during migration (old → new): `Section9a→Section8a
 | `no_cloudtrail` | — (disabled) | CW: namespace=Lambda,ApplicationELB,ELB | CWLogs: matches lambda |
 | `kinesis_firehose_all_sources` | lambda, ALBv2(2015-12-01), ELB(2012-06-01) | KF: namespace=ApplicationELB,ELB,Lambda,EC2 | KF: namespace=aws/lambda |
 | `cw_metrics_lambda_log_forwarder` | lambda, ALBv2(2015-12-01), ELB(2012-06-01) | CW: namespace=Lambda,ApplicationELB,ELB | CWLogs: matches lambda |
-| `only_cloudtrail_with_loggroup_tags` | lambda | KF: namespace=ApplicationELB,ELB,EC2 | — |
+| `only_cloudtrail_with_loggroup_tags` | lambda | KF: namespace=Lambda | — |
 | `all_existing_buckets` | lambda | — (no metrics source) | — |
 | `existing_cloudtrail_alb_source` | — (existing source) | KF: namespace=ApplicationELB,Lambda | — |
 | `existing_cloudtrail_elb_source` | — (existing source) | KF: namespace=ELB,EC2,Lambda | — |

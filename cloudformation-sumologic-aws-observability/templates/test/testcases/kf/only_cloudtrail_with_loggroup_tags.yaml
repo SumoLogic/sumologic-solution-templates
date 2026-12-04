@@ -16,10 +16,18 @@ TestCase:
     # Create a dummy Lambda function tagged for AWSO metrics tag filter validation
     - Name: CreateLambdaFunction
       CFNTemplateURL: "test/setup-infra/create_lambda_function.yaml"
+      # The harness invokes this function every 30s (Lambda traffic generator) so the AWS/Lambda metrics and the Lambda
+      # CloudTrail events the SourceQueryFilters below look for exist. It only starts when a function name is listed
+      # under Lambda.Functions of the AWSResourceValidation assertion.
+      ImpactedParametersPath:
+        LambdaFunctionName:
+          - "assertions[AssertType==AWSResourceValidation].Assert['Lambda#Functions#0'].Name"
 
     # Create "existing" CloudWatch Log Groups (AWSO auto-subscribes existing based on Section7e tags)
     - Name: CreateCWLogGroups
       CFNTemplateURL: "test/setup-infra/create_cloudwatch_loggroups.yaml"
+      CFNParameters:
+        CreateTagTestGroups: 'true'
       ImpactedParametersPath:
         LogGroupByPatternName:
           - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#ExistingLogGroups#0'].Name"
@@ -33,6 +41,45 @@ TestCase:
           - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#ExistingLogGroups#2'].Name"
         LogGroupBothArn:
           - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#ExistingLogGroups#2'].Arn"
+        # Tag test groups. TagNoMatch has only an Owner tag, TagRemoved only the matching tag, TagLater no tag.
+        LogGroupTagNoMatchName:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NotSubscribedLogGroups#0'].Name"
+        LogGroupTagNoMatchArn:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NotSubscribedLogGroups#0'].Arn"
+        LogGroupTagRemovedName:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NotSubscribedLogGroups#1'].Name"
+        LogGroupTagRemovedArn:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#NotSubscribedLogGroups#1'].Arn"
+        LogGroupTagKeptName:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#ExistingLogGroups#3'].Name"
+        LogGroupTagKeptArn:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#ExistingLogGroups#3'].Arn"
+        LogGroupTagLaterName:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#ExistingLogGroups#4'].Name"
+        LogGroupTagLaterArn:
+          - "assertions[AssertType==AWSResourceValidation].Assert['CloudWatchLogGroups#ExistingLogGroups#4'].Arn"
+
+  # Tag changes AFTER the stack exists. The log group connector subscribes a log group when a matching tag is added
+  # (TagResource) and unsubscribes it when the last matching tag is removed (UntagResource). The two steps run one after
+  # the other, WaitSeconds gives CloudTrail -> EventBridge -> the connector Lambda time before the assertions run.
+  PostRequisitesInfra:
+    - Name: TagLogGroupLater
+      CFNTemplateURL: "test/setup-infra/change_loggroup_tags.yaml"
+      WaitSeconds: 90
+      CFNParameters:
+        LogGroupName: '${LogGroupTagLaterName}'
+        TagKey: 'Environment'
+        TagValue: 'production'
+        Action: 'Add'
+    - Name: UntagLogGroupRemoved
+      DependsOn: TagLogGroupLater
+      CFNTemplateURL: "test/setup-infra/change_loggroup_tags.yaml"
+      WaitSeconds: 90
+      CFNParameters:
+        LogGroupName: '${LogGroupTagRemovedName}'
+        TagKey: 'Environment'
+        TagValue: 'production'
+        Action: 'Remove'
 
   Parameters:
     Values:
@@ -193,8 +240,13 @@ TestCase:
     - AssertType: AWSResourceValidation
       Skip: false
       Assert:
+        Lambda:
+          Functions:
+            - Name: ""
         CloudWatchLogGroups:
           ExpectedDestinationArn: ""
+          # The filter the log group connector creates, so some other subscription filter cannot satisfy the check.
+          ExpectedFilterName: "SumoLGLBDFilter"
           LogEventCount: 10
           ExistingLogGroups:
             - Name: ""
@@ -206,6 +258,24 @@ TestCase:
             - Name: ""
               Arn: ""
               Type: "Both"
+            # Twin of the untagged group below, same single matching tag and never untagged. Subscribed here, so the
+            # unsubscribed twin below is down to the tag removal and not to the setup.
+            - Name: ""
+              Arn: ""
+              Type: "ByTags"
+            # Had no tag when the stack was created, subscribed after TagLogGroupLater added Environment=production.
+            - Name: ""
+              Arn: ""
+              Type: "ByTags"
+          # Must NOT carry the connector's filter: TagNoMatch never matched the Section7e tags (the existing groups scan
+          # skipped it), TagRemoved matched until UntagLogGroupRemoved took its only matching tag away.
+          NotSubscribedLogGroups:
+            - Name: ""
+              Arn: ""
+              Type: "ByTags"
+            - Name: ""
+              Arn: ""
+              Type: "ByTags"
           SubscriptionCheckTimeoutSeconds: 240
 
     - AssertType: SumoSourceLogsValidation

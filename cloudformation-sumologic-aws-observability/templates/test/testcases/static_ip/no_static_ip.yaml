@@ -8,13 +8,10 @@ Global:
       Section1eSumoLogicResourceRemoveOnDeleteStack: 'true'
       Section2aAccountAlias: 'infrat5'
 TestCase:
-  TestName: awsoWithStaticIp
+  TestName: noStaticIp
   Regions: '${SUMO_REGIONS}'
   Skip: false
-  # The network stack is deployed first, AWSO picks it up from SSM and attaches LambdaHelper and LambdaHelperAlias to the VPC.
-  PreRequisitesInfra:
-    - Name: CreateStaticOutboundIpNetwork
-      CFNTemplateURL: "https://sumologic-appdev-aws-sam-apps.s3.amazonaws.com/aws-observability-versions/v3.1.0/templates/static_outbound_ip.template.yaml"
+  # No /sumologic/awso/network/private-subnet-ids and security-group-id in SSM: AWSO must behave as before, Lambdas stay outside a VPC.
   Parameters:
     Values:
       Section1aSumoLogicDeployment: '${SUMO_DEPLOYMENT}'
@@ -46,3 +43,8 @@ TestCase:
         Outputs:
           - LambdaVpcAttached
           - LambdaSubnetIds
+    - AssertType: ParameterCheck
+      Assert:
+        CreateCommonResources:
+          LambdaSubnetIds: ""
+          LambdaSecurityGroupIds: ""
