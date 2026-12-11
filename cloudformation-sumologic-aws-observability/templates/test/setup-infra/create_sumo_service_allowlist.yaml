@@ -30,6 +30,12 @@ Parameters:
     Type: AWS::SSM::Parameter::Value<String>
     Description: "SSM parameter name holding the security group ID of the Lambda. This is the SSMSecurityGroupIdParameter output of static_outbound_ip.template.yaml. The parameter must exist when this stack is created."
     Default: "/sumologic/awso/network/security-group-id"
+  RunnerPublicIp:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^((\\d{1,3}\\.){3}\\d{1,3})(, *((\\d{1,3}\\.){3}\\d{1,3}))*$"
+    ConstraintDescription: "Must be blank, or one or more IPv4 addresses separated by commas, for example 203.0.113.7,198.51.100.4."
+    Description: "Public IP of the machine that runs the test, or several separated by commas when the machine reaches the internet through more than one address (the address a web site sees can differ from the one Sumo Logic sees). Each one is allowlisted, because the harness calls the Sumo Logic API from there (source, app and log checks) and the allowlist would reject it. Required when EnableAllowlist is true, enabling the allowlist without it locks that machine out."
   EnableAllowlist:
     Type: String
     Description: "true - enable the Service Allowlist after adding the IP, if it is not enabled. The allowlist is turned off again on stack delete only when this stack turned it on. false - only add the IP."
@@ -136,42 +142,84 @@ Resources:
               return any(item.get("cidr") == cidr for item in items)
 
 
+          def runner_ips(props):
+              """RunnerPublicIp is one IPv4 address or several, comma separated. Blanks and repeats are dropped."""
+              ips = []
+              for ip in (props.get("RunnerPublicIp") or "").split(","):
+                  ip = ip.strip()
+                  if ip and ip not in ips:
+                      ips.append(ip)
+              return ips
+
+
+          def target_cidrs(props):
+              """The NAT IP, plus every address of the machine that runs the test."""
+              nat = nat_cidr(props)
+              cidrs = [("NAT", nat)]
+              for ip in runner_ips(props):
+                  if f"{ip}/32" != nat:  # the runner can be the NAT IP, one entry is enough
+                      cidrs.append(("test runner", f"{ip}/32"))
+              return cidrs
+
+
           def create_or_update(event):
               props = event["ResourceProperties"]
-              cidr = nat_cidr(props)
-              added_by_us = False
-              if not listed(props, cidr):
-                  call(props, "POST", "/v1/serviceAllowlist/addresses/add",
-                       {"data": [{"cidr": cidr, "description": "AWSO test automation static outbound IP"}]})
-                  added_by_us = True
-                  LOGGER.info("Added %s to the Service Allowlist.", cidr)
-              else:
-                  LOGGER.info("%s is already in the Service Allowlist.", cidr)
-              # The IP is added before the allowlist is enabled, so the calls of this stack are never blocked.
-              enabled_by_us = False
-              if props.get("EnableAllowlist") == "true" and not allowlist_enabled(props):
+              enable = props.get("EnableAllowlist") == "true"
+              if enable and not runner_ips(props):
+                  # Nothing has been changed yet. Enabling without the runner's IP would reject the harness's own
+                  # Sumo Logic calls (and UI logins, for the Login type).
+                  raise Exception("RunnerPublicIp is required when EnableAllowlist is true, otherwise the machine "
+                                  "running the test is locked out of the Sumo Logic API.")
+              added = []  # [cidr, 1 when this stack added it]
+              for label, cidr in target_cidrs(props):
+                  if not listed(props, cidr):
+                      call(props, "POST", "/v1/serviceAllowlist/addresses/add",
+                           {"data": [{"cidr": cidr, "description": f"AWSO test automation {label} IP"}]})
+                      added.append([cidr, 1])
+                      LOGGER.info("Added the %s IP %s to the Service Allowlist.", label, cidr)
+                  else:
+                      added.append([cidr, 0])
+                      LOGGER.info("The %s IP %s is already in the Service Allowlist.", label, cidr)
+              # Every IP is added before the allowlist is enabled, so the calls of this stack are never blocked.
+              enabled_by_us = 0
+              if enable and not allowlist_enabled(props):
                   call(props, "POST", "/v1/serviceAllowlist/enable?allowlistType=" + props["AllowlistType"])
-                  enabled_by_us = True
+                  enabled_by_us = 1
                   LOGGER.info("Enabled the Service Allowlist.")
+              data = {"AllowlistedCidrs": ",".join(c for c, _ in added)}
               if event["RequestType"] == "Update":
-                  return event["PhysicalResourceId"], {"Cidr": cidr}
-              # The physical ID remembers what Delete has to undo: the CIDR, whether this stack added it, and whether
-              # this stack enabled the allowlist.
-              return f"{cidr}|{'1' if added_by_us else '0'}|{'1' if enabled_by_us else '0'}", {"Cidr": cidr}
+                  return event["PhysicalResourceId"], data
+              # The physical ID remembers what Delete has to undo: every CIDR and whether this stack added it, and
+              # whether this stack enabled the allowlist.
+              return json.dumps({"c": added, "e": enabled_by_us}, separators=(",", ":")), data
+
+
+          def parse_physical_id(physical_id):
+              """{"c": [[cidr, added]], "e": enabled}, or the format of the first version: cidr|added|enabled."""
+              try:
+                  state = json.loads(physical_id)
+                  if isinstance(state, dict) and "c" in state:
+                      return state
+              except ValueError:
+                  pass
+              cidr, added, enabled = (physical_id.split("|") + ["0", "0"])[:3]
+              if "/" not in cidr:
+                  return {"c": [], "e": 0}  # Create failed before anything was added.
+              return {"c": [[cidr, int(added == "1")]], "e": int(enabled == "1")}
 
 
           def delete(event):
               props = event["ResourceProperties"]
-              cidr, added_by_us, enabled_by_us = (event["PhysicalResourceId"].split("|") + ["0", "0"])[:3]
-              if "/" not in cidr:
-                  return  # Create failed before anything was added.
-              # Turn the allowlist off first, otherwise removing the IP could block this stack's own calls.
-              if enabled_by_us == "1":
+              state = parse_physical_id(event["PhysicalResourceId"])
+              # Turn the allowlist off first, otherwise removing an IP could block this stack's own calls.
+              if state["e"]:
                   call(props, "POST", "/v1/serviceAllowlist/disable?allowlistType=" + props["AllowlistType"])
                   LOGGER.info("Disabled the Service Allowlist.")
-              if added_by_us == "1" and listed(props, cidr):
-                  call(props, "POST", "/v1/serviceAllowlist/addresses/remove", {"data": [{"cidr": cidr}]})
-                  LOGGER.info("Removed %s from the Service Allowlist.", cidr)
+              for cidr, added_by_us in state["c"]:
+                  # An IP that was already listed (for example added by hand) is not this stack's to remove.
+                  if added_by_us and listed(props, cidr):
+                      call(props, "POST", "/v1/serviceAllowlist/addresses/remove", {"data": [{"cidr": cidr}]})
+                      LOGGER.info("Removed %s from the Service Allowlist.", cidr)
 
 
           def handler(event, context):
@@ -213,9 +261,10 @@ Resources:
       SumoAccessKey: !Ref SumoLogicAccessKey
       NatPublicIpParameter: !Ref NatPublicIpSSMParameter
       EnableAllowlist: !Ref EnableAllowlist
+      RunnerPublicIp: !Ref RunnerPublicIp
       AllowlistType: !Ref AllowlistType
 
 Outputs:
-  AllowlistedCidr:
-    Description: The NAT public IP added to the Sumo Logic Service Allowlist.
-    Value: !GetAtt SumoServiceAllowlistIP.Cidr
+  AllowlistedCidrs:
+    Description: The NAT public IP and the test runner IPs on the Sumo Logic Service Allowlist, comma separated.
+    Value: !GetAtt SumoServiceAllowlistIP.AllowlistedCidrs

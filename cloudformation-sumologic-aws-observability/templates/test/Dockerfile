@@ -1,4 +1,6 @@
-FROM python:3.14-alpine
+# Pinned to Alpine 3.24, which packages Ruby 3.4. The unpinned tag moved to Alpine 3.25 (Ruby 4.0), where cfn-nag 0.8.10
+# crashes on load: kwalify 0.7.2 (2011) calls StringScanner#peep, which newer Ruby no longer has.
+FROM python:3.15-alpine3.24
 
 # Install git using apk
 RUN apk update && apk add git ruby ruby-dev build-base

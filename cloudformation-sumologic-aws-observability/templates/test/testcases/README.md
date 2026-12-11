@@ -4,10 +4,10 @@
 
 | Category | Description | Test Cases |
 |---|---|---|
-| **`common/`** | No CW log source dependency — LB auto-enable, existing sources, apps-only, nothing-to-install | `nothing_to_install`, `only_apps_install`, `existing_cloudtrail_alb_source`, `existing_cloudtrail_elb_source`, `permission_checker`, `s3_bucket_retention`, `alb_auto_enable_existing`, `elb_auto_enable_existing`, `existing_source_with_alb_bucket`, `existing_source_with_elb_bucket`, `alb_new_elb_existing`, `elb_new_alb_existing`, `all_existing_buckets`, `all_existing_source_urls` |
-| **`kf/`** | Kinesis Firehose log source — **recommended path** | `default_param_no_alias_and_csv`, `default_param_no_cloudtrail_invalid_mapping_csv`, `default_param_no_cloudtrail_valid_mapping_csv`, `kinesis_firehose_all_sources`, `kinesis_firehose_all_sources_no_apps`, `only_cloudtrail_with_loggroup_tags`, `remove_on_delete_false`, `create_source_existing_bucket_existing_sources`, `no_metrics_source`, `kf_logs_subscribe_new_only` |
+| **`common/`** | No CW log source dependency — LB auto-enable, existing sources, apps-only, nothing-to-install | `nothing_to_install`, `only_apps_install`, `existing_cloudtrail_alb_source`, `existing_cloudtrail_elb_source`, `permission_checker`, `s3_bucket_retention`, `alb_auto_enable_existing`, `elb_auto_enable_existing`, `existing_source_with_alb_bucket`, `existing_source_with_elb_bucket`, `alb_new_elb_existing`, `elb_new_alb_existing`, `all_existing_buckets`, `all_existing_source_urls`, `all_same_existing_bucket`, `mixed_new_existing_bucket` |
+| **`kf/`** | Kinesis Firehose log source — **recommended path** | `default_param_no_alias_and_csv`, `default_param_no_cloudtrail_invalid_mapping_csv`, `default_param_no_cloudtrail_valid_mapping_csv`, `kinesis_firehose_all_sources`, `kinesis_firehose_all_sources_no_apps`, `only_cloudtrail_with_loggroup_tags`, `remove_on_delete_false`, `create_source_existing_bucket_existing_sources`, `no_metrics_source`, `kf_logs_subscribe_new_only`, `kinesis_existing_source_urls` |
 | **`cw/`** | CloudWatch Lambda Forwarder log source — legacy | `cw_metrics_lambda_log_forwarder`, `no_cloudtrail`, `existing_cloudtrail_bucket`, `tag_filters_for_cw_metric_source_with_custom_namespaces` |
-| **`migrate/v3_0/`** | Stack migration from older AWSO versions to v3.0.0 | `v2_12_to_v3_0_all_sources`, `v2_13_to_v3_0_all_sources`, `v2_14_to_v3_0_all_sources`, `v2_15_to_v3_0_all_sources` |
+| **`migrate/v3_0/`** | Stack migration from older AWSO versions to v3.0.0 (the folder name predates 3.1.0; the other cases deploy 3.1.0) | `v2_12_to_v3_0_all_sources`, `v2_13_to_v3_0_all_sources`, `v2_14_to_v3_0_all_sources`, `v2_15_to_v3_0_all_sources` |
 | **`static_ip/`** | Sumo Logic API allowlist — AWSO Lambda functions in a VPC behind a NAT Gateway with a static IP | `no_static_ip`, `new_vpc_cf_default`, `new_vpc_cf_eip`, `new_vpc_cf_default_apps`, `new_vpc_ssm_custom_names`, `existing_vpc_cf_ids`, `existing_vpc_ssm_vpcid_only`, `existing_vpc_ssm_all` |
 | **`upgrade_update/update/v3_0/`** | In-place stack updates on v3.0.0 — parameter changes, source type switches | `account_alias_update`, `add_apps_on_update`, `add_cloudtrail_source`, `alb_enable_mode_new_to_both`, `cw_metrics_to_kf_metrics`, `disabled_telemetry`, `enable_telemetry`, `lambda_to_kf_logs`, `namespace_update` |
 
@@ -527,7 +527,30 @@ Parameter renames handled during migration (old → new): `Section9a→Section8a
 | `create_vpc_with_ssm_input.yaml` | A bare VPC (no IGW, NAT or subnets) and its `/sumologic/awso/network/vpc-id` input |
 | `create_customer_network.yaml` | A complete customer network: VPC, IGW, NAT, two private subnets, security group (outbound 443). `PublishSsmInputs: 'true'` also publishes `vpc-id`, `private-subnet-ids`, `security-group-id`, `elastic-ip-allocation-id` as SSM inputs |
 | `create_elastic_ip.yaml` | An unattached Elastic IP the customer allocated |
-| `create_sumo_service_allowlist.yaml` | Lambda in the VPC that adds the NAT IP to the Sumo Service Allowlist and enables it (`allowlistType`, default `Login`), and disables and removes it on delete. Runs inside the VPC so its calls leave through the NAT IP |
+| `create_sumo_service_allowlist.yaml` | Lambda in the VPC that adds the NAT IP **and the IP(s) of the machine running the test** (`RunnerPublicIp`, one address or several separated by commas) to the Sumo Service Allowlist, then enables it (`allowlistType`, default `Login`), and on delete disables it and removes only the IPs it added. Runs inside the VPC so its calls leave through the NAT IP |
+
+**The test machine's IP is allowlisted too.** The harness checks sources, apps and logs with the Sumo Logic API from the machine
+running the test (`SumoSourceExistenceValidation` and the other Sumo validations). With the allowlist on, only the NAT IP would be
+allowed and those calls get `401 Credential could not be verified`. The cases pass `RunnerPublicIp: '${RUNNER_PUBLIC_IP}'` to the
+allowlist step.
+
+`RUNNER_PUBLIC_IP` is one IPv4 address or several separated by commas. When it is not exported the harness asks four services
+(`checkip.amazonaws.com`, `api.ipify.org`, `ifconfig.me`, `icanhazip.com`) and uses **every distinct address they report**. A machine
+behind a company network or a VPN can have more than one outbound address and different services can see different ones, so
+allowlisting only one can still end in a 401. Export `RUNNER_PUBLIC_IP` yourself when you know the address Sumo Logic sees, an
+exported value is used as it is and nothing is looked up. If no service answers the harness logs a warning and the allowlist stack
+fails on the unresolved `${RUNNER_PUBLIC_IP}` (the stack never enables the allowlist without a runner address). The allowlist is
+org wide for the length of a run (about 40 minutes), use a test org, and the extra addresses are removed again on delete unless
+they were on the list before the run.
+
+**SSM parameters are shared between cases.** Every case writes or reads `/sumologic/awso/network/*` (the custom-names case uses
+`/sumologic/awso/test/network/*`). Before each case is deployed the harness (`Ssm-Network-Parameters` pre-deployment check) **deletes
+every parameter under `/sumologic/awso`**, tagged or not, and reports each one as a warning (`Deleted <name>, it was there before this
+test case.`). A parameter that cannot be deleted fails the case. After cleanup it also removes any parameter tagged
+`CreatedBy=sumologic-awso` whose stack no longer exists. Use these cases only in a test account, never in one that holds
+parameters you publish under `/sumologic/awso`. Run them one at a time (`ParallelTestsRun: 1`): with more than one case in the same
+region they delete each other's parameters. The check runs before the pre-requisites, so the parameters a case's own network stack
+writes are not affected. To clear a leftover by hand: `aws ssm delete-parameters --region <region> --names <names>`.
 
 Pre-requisites deploy in the order `DependsOn` gives. Cleanup deletes AWSO first, then the pre-requisites in reverse
 dependency order (allowlist stack before the network stack).
