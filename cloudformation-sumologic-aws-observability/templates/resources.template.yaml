@@ -228,6 +228,14 @@ Parameters:
     Type: String
     Description: "Provide a source Category for the Kinesis Firehose source for Logs Source."
     Default: ""
+  EnableKinesisFirehoseLogsS3AutoReplay:
+    Type: String
+    Description: "Yes - Configure S3 auto replay on the Kinesis Firehose for Logs Source, so Sumo Logic ingests the logs that Firehose failed to deliver and stored in the failed data S3 bucket.
+                  No - Do not configure S3 auto replay."
+    Default: 'Yes'
+    AllowedValues:
+      - 'Yes'
+      - 'No'
 
   MPS3BucketName:
     Type: String
@@ -302,6 +310,9 @@ Conditions:
   install_cloudwatch_logs_source: !Equals [ !Ref CreateCloudWatchLogSource, 'Yes' ]
   install_kf_metric_source: !Equals [ !Ref CreateKinesisFirehoseMetricsSource, 'Yes' ]
   install_kf_logs_source: !Equals [ !Ref CreateKinesisFirehoseLogSource, 'Yes' ]
+  enable_kf_logs_s3_replay: !And
+    - !Condition install_kf_logs_source
+    - !Equals [ !Ref EnableKinesisFirehoseLogsS3AutoReplay, 'Yes' ]
 
   install_collector: !Or
     - !Condition install_metadata_source
@@ -371,6 +382,7 @@ Conditions:
     - !Condition install_elb_logs_source
     - !Condition install_cloudtrail_logs_source
     - !Condition install_kf_metric_source
+    - !Condition enable_kf_logs_s3_replay
 
   # Existing source update conditions
   update_alb_source: !Not [ !Equals [ !Ref ALBLogsSourceApiUrl, '' ] ]
@@ -843,6 +855,33 @@ Resources:
                 - "arn:${AWS::Partition}:s3:::${S3Bucket}/*"
                 - S3Bucket: !If [ create_cloudtrail_bucket, !Ref CommonS3Bucket, !Ref CloudTrailLogsBucketName ]
 
+  # Lets Sumo Logic read the failed data bucket for S3 auto replay of the Kinesis Firehose for Logs source.
+  # The bucket is always named aws-observability-logs-<stack id suffix>: it is either CommonS3Bucket or
+  # created by the Firehose nested stack, both with the same name expression.
+  SumoLogicKinesisLogsS3Policy:
+    Type: AWS::IAM::Policy
+    Condition: enable_kf_logs_s3_replay
+    Properties:
+      PolicyName: SumoLogicAwsSourcesPoliciesS3KinesisLogs
+      Roles:
+        - !Ref SumoLogicSourceRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:ListBucketVersions
+              - s3:ListBucket
+            Resource:
+              - !Sub
+                - "arn:${AWS::Partition}:s3:::aws-observability-logs-${StackSuffix}"
+                - StackSuffix: !Select [ 0, !Split [ "-", !Select [ 2, !Split [ "/", !Ref "AWS::StackId" ] ] ] ]
+              - !Sub
+                - "arn:${AWS::Partition}:s3:::aws-observability-logs-${StackSuffix}/*"
+                - StackSuffix: !Select [ 0, !Split [ "-", !Select [ 2, !Split [ "/", !Ref "AWS::StackId" ] ] ] ]
+
   SumoLogicSourceRole:
     Type: AWS::IAM::Role
     Condition: install_sumo_logic_role
@@ -1288,6 +1327,36 @@ Resources:
         account: !GetAtt AccountAliasValue.ACCOUNT_ALIAS
         region: !Ref "AWS::Region"
         accountid: !Ref "AWS::AccountId"
+
+  # Configures S3 auto replay on the source above. It is a separate step because the source has to exist
+  # first (the Firehose stack needs its URL), and the failed data bucket and IAM policy only exist afterwards.
+  KinesisFirehoseLogsS3AutoReplay:
+    Condition: enable_kf_logs_s3_replay
+    Type: Custom::KinesisLogsS3AutoReplay
+    DependsOn:
+      - KinesisFirehoseLogsStack
+      - SumoLogicKinesisLogsS3Policy
+    Properties:
+      ServiceToken: !GetAtt LambdaHelper.Arn
+      Region: !Ref "AWS::Region"
+      RemoveOnDeleteStack: !Ref RemoveSumoLogicResourcesOnDeleteStack
+      # The failed data bucket is created by CommonS3Bucket, the metrics stack or the logs stack, depending on
+      # the options. Referencing the optional ones here makes this wait for the bucket, whichever one creates it.
+      # These two values are not used by the Lambda.
+      WaitForCommonBucket: !If [ create_target_s3_bucket, !Ref CommonS3Bucket, "" ]
+      WaitForMetricsStack: !If [ install_kf_metric_source, !GetAtt KinesisFirehoseMetricsStack.Outputs.KinesisMetricsRoleARN, "" ]
+      CollectorId: !GetAtt SumoLogicHostedCollector.COLLECTOR_ID
+      SourceId: !Ref KinesisFirehoseLogsSource
+      SumoAccessID: !Ref SumoLogicAccessID
+      SumoAccessKey: !Ref SumoLogicAccessKey
+      SumoDeployment: !Ref SumoLogicDeployment
+      BucketName: !Join
+        - ""
+        - - "aws-observability-logs-"
+          - !Select [ 0, !Split [ "-", !Select [ 2, !Split [ "/", !Ref "AWS::StackId" ] ] ] ]
+      # Matches what Firehose writes: see ErrorOutputPrefix in kinesis_firehose_cw_logs.template.yaml
+      PathExpression: "SumoLogic-Kinesis-Failed-Logs/http-endpoint-failed/*"
+      RoleArn: !GetAtt SumoLogicSourceRole.Arn
 
   ############# START - RESOURCES FOR EXISTING SOURCE FIELD UPDATES #################
 
