@@ -151,34 +151,70 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              # Read-only discovery and the Lambda's own logging.
               - Effect: Allow
                 Action:
                   - elasticloadbalancing:DescribeLoadBalancerAttributes
                   - elasticloadbalancing:DescribeLoadBalancers
-                  - elasticloadbalancing:ModifyLoadBalancerAttributes
                   - logs:CreateLogGroup
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                   - ec2:DescribeInstances
                   - ec2:DescribeVpcs
-                  - ec2:DeleteFlowLogs
-                  - ec2:CreateFlowLogs
                   - ec2:DescribeFlowLogs
-                  - logs:CreateLogDelivery
-                  - logs:DeleteLogDelivery
-                  - s3:GetBucketPolicy
-                  - s3:PutBucketPolicy
                   - s3:ListAllMyBuckets
                   - s3:GetBucketLocation
-                  - s3:PutBucketAcl
-                  - s3:GetBucketAcl
                 Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketPolicy
+                  - s3:PutBucketPolicy
+                  - s3:GetBucketAcl
+                  - s3:PutBucketAcl
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${BucketName}"
               - Effect: Allow
                 Action:
                   - s3:GetBucketLogging
                   - s3:PutBucketLogging
                 Resource:
                   - !Sub "arn:${AWS::Partition}:s3:::${BucketName}"
+              - !If
+                - enable_alb_logging
+                - Effect: Allow
+                  Action:
+                    - elasticloadbalancing:ModifyLoadBalancerAttributes
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/app/*/*"
+                - !Ref AWS::NoValue
+              - !If
+                - enable_elb_logging
+                - Effect: Allow
+                  Action:
+                    - elasticloadbalancing:ModifyLoadBalancerAttributes
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/*"
+                - !Ref AWS::NoValue
+              # VPC flow logs are only created/deleted in VPC mode.
+              - !If
+                - enable_vpc_flow_logs_logging
+                - Effect: Allow
+                  Action:
+                    - ec2:CreateFlowLogs
+                    - ec2:DeleteFlowLogs
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
+                    - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-flow-log/*"
+                - !Ref AWS::NoValue
+              # logs:*LogDelivery do not support resource-level permissions, so '*' is required.
+              - !If
+                - enable_vpc_flow_logs_logging
+                - Effect: Allow
+                  Action:
+                    - logs:CreateLogDelivery
+                    - logs:DeleteLogDelivery
+                  Resource: '*'
+                - !Ref AWS::NoValue
 
   EnableNewAWSResourcesLambda:
     Type: 'AWS::Lambda::Function'
