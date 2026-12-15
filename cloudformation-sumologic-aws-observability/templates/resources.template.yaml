@@ -734,10 +734,21 @@ Resources:
       IsLogging: true
       IsMultiRegionTrail: false
       S3BucketName: !If [ create_cloudtrail_bucket, !Ref CommonS3Bucket, !Ref CloudTrailLogsBucketName ]
+      # Aws-Observability-<alias>-<first part of the stack id>. The stack id part is the same one the bucket uses
+      # (aws-observability-logs-<id>), so a trail of a stack that is still running (v2 named it Aws-Observability-<alias>)
+      # never has the same name and the two can run side by side during a migration.
       TrailName: !Join
         - ""
         - - "Aws-Observability-"
           - !GetAtt AccountAliasValue.ACCOUNT_ALIAS
+          - "-"
+          - !Select
+            - 0
+            - !Split
+              - "-"
+              - !Select
+                - 2
+                - !Split [ "/", !Ref "AWS::StackId" ]
 
   CommonSNSpolicy:
     Condition: create_target_s3_bucket
