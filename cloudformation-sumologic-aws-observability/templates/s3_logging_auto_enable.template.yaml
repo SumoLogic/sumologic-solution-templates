@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: "Version - v3.0.0: Template to Lambda Function for auto enable s3 logs for S3 Buckets, VPCs, Subnets, Network Interfaces, Application load balancer and Classic load balancer"
+Description: "Version - v3.0.0: Template to Lambda Function for auto enable s3 logs for S3 Buckets, Application load balancer and Classic load balancer"
 
 Mappings:
 
@@ -61,13 +61,11 @@ Parameters:
   AutoEnableLogging:
     Type: String
     Description: "S3 - To Enable S3 Audit Logging for new S3 buckets.
-                  VPC - To Enable VPC flow logs for new VPC, Subnets and Network Interfaces.
                   ALB - To Enable S3 Logging for new Application Load Balancer.
                   ELB - To Enable S3 logging for new Classic Load Balancer"
     AllowedPattern: ".+"
     AllowedValues:
       - 'S3'
-      - 'VPC'
       - 'ALB'
       - 'ELB'
 
@@ -104,7 +102,7 @@ Parameters:
       - true
       - false 
     Default: true
-    Description: "True - To remove S3 logging or Vpc flow logs.
+    Description: "True - To remove S3 logging.
                   False - To keep the S3 logging."
     Type: String
 
@@ -112,7 +110,6 @@ Conditions:
   enable_alb_logging: !Equals [!Ref AutoEnableLogging, 'ALB']
   enable_elb_logging: !Equals [!Ref AutoEnableLogging, 'ELB']
   enable_s3_buckets_logging: !Equals [!Ref AutoEnableLogging, 'S3']
-  enable_vpc_flow_logs_logging: !Equals [!Ref AutoEnableLogging, 'VPC']
 
   auto_enable_existing: !Or
     - !Equals [ !Ref AutoEnableResourceOptions, 'Existing' ]
@@ -129,9 +126,6 @@ Conditions:
   enable_s3_log_events: !And
     - !Condition auto_enable_new
     - !Condition enable_s3_buckets_logging
-  enable_vpc_log_events: !And
-    - !Condition auto_enable_new
-    - !Condition enable_vpc_flow_logs_logging
 
 Resources:
 
@@ -160,8 +154,6 @@ Resources:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                   - ec2:DescribeInstances
-                  - ec2:DescribeVpcs
-                  - ec2:DescribeFlowLogs
                   - s3:ListAllMyBuckets
                   - s3:GetBucketLocation
                 Resource: '*'
@@ -194,26 +186,6 @@ Resources:
                     - elasticloadbalancing:ModifyLoadBalancerAttributes
                   Resource:
                     - !Sub "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/*"
-                - !Ref AWS::NoValue
-              # VPC flow logs are only created/deleted in VPC mode.
-              - !If
-                - enable_vpc_flow_logs_logging
-                - Effect: Allow
-                  Action:
-                    - ec2:CreateFlowLogs
-                    - ec2:DeleteFlowLogs
-                  Resource:
-                    - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
-                    - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-flow-log/*"
-                - !Ref AWS::NoValue
-              # logs:*LogDelivery do not support resource-level permissions, so '*' is required.
-              - !If
-                - enable_vpc_flow_logs_logging
-                - Effect: Allow
-                  Action:
-                    - logs:CreateLogDelivery
-                    - logs:DeleteLogDelivery
-                  Resource: '*'
                 - !Ref AWS::NoValue
 
   EnableNewAWSResourcesLambda:
@@ -263,45 +235,6 @@ Resources:
       Name: !Join
         - ""
         - - "sumo-logic-s3-buckets-"
-          - !Select
-            - 0
-            - !Split
-              - "-"
-              - !Select
-                - 2
-                - !Split ["/", !Ref "AWS::StackId"]
-      State: ENABLED
-      Targets:
-        - Arn: !GetAtt EnableNewAWSResourcesLambda.Arn
-          Id: Main
-
-  AutoEnableVPCEventsInvokePermission:
-    Type: AWS::Lambda::Permission
-    Condition: enable_vpc_log_events
-    Properties:
-      Action: lambda:InvokeFunction
-      FunctionName: !Ref EnableNewAWSResourcesLambda
-      Principal: "events.amazonaws.com"
-      SourceArn: !GetAtt AutoEnableVPCEventsRuleTrigger.Arn
-
-  AutoEnableVPCEventsRuleTrigger:
-    Type: 'AWS::Events::Rule'
-    Condition: enable_vpc_log_events
-    Properties:
-      Description: Auto-Enable VPC Flow logs for VPCs with Lambda from events
-      EventPattern:
-        source:
-          - aws.ec2
-        detail-type:
-          - AWS API Call via CloudTrail
-        detail:
-          eventSource:
-            - ec2.amazonaws.com
-          eventName:
-            - CreateVpc
-      Name: !Join
-        - ""
-        - - "sumo-logic-vpc-"
           - !Select
             - 0
             - !Split
@@ -410,7 +343,7 @@ Resources:
     Condition: auto_enable_existing
     Properties:
       ServiceToken: !GetAtt EnableExisitngAWSResourcesLambda.Arn
-      AWSResource: !If [enable_s3_buckets_logging, "s3", !If [enable_vpc_flow_logs_logging, "vpc", !If [enable_alb_logging, "elbv2", "elb"]] ]
+      AWSResource: !If [enable_s3_buckets_logging, "s3", !If [enable_alb_logging, "elbv2", "elb"]]
       BucketName: !Ref BucketName
       Filter: !Ref FilterExpression
       BucketPrefix: !Ref BucketPrefix
