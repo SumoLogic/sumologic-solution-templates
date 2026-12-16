@@ -1,5 +1,5 @@
 # AWS Observability Deployment using Script
-The `DeployTemplate.sh` enables you to deploy the AWS Observability v3.0.0 CloudFormation template using AWS CLI commands.
+The `DeployTemplate.sh` enables you to deploy the AWS Observability v3.1.0 CloudFormation template using AWS CLI commands.
 
 ## Pre-Requisite
 [AWS CLI](https://aws.amazon.com/cli/)

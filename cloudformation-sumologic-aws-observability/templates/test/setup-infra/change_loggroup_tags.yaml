@@ -1,0 +1,136 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Test setup. Adds or removes one tag on an EXISTING CloudWatch log group, with the TagResource / UntagResource API. The AWSO log group connector Lambda listens to those CloudTrail events (TagResource, UntagResource) through EventBridge and subscribes or unsubscribes the log group. Used as a PostRequisitesInfra step, because the test harness only creates stacks and cannot change a tag any other way. Deleting this stack changes nothing.
+
+Parameters:
+  LogGroupName:
+    Type: String
+    Description: "Name of the existing log group, for example the LogGroupTagLaterName output of create_cloudwatch_loggroups.yaml."
+    AllowedPattern: "^[A-Za-z0-9_./#-]+$"
+  TagKey:
+    Type: String
+    Default: "Environment"
+    Description: "Tag key to add or remove (matches Section7eAutoSubscribeLogGroupByTags)."
+  TagValue:
+    Type: String
+    Default: "production"
+    Description: "Tag value to add. Not used by Remove."
+  Action:
+    Type: String
+    Default: "Add"
+    AllowedValues:
+      - "Add"
+      - "Remove"
+    Description: "Add - tag the log group. Remove - untag it."
+
+Resources:
+  ChangeLogGroupTagRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+      Policies:
+        - PolicyName: ChangeLogGroupTag
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - logs:TagResource
+                  - logs:UntagResource
+                  - logs:ListTagsForResource
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${LogGroupName}"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${LogGroupName}:*"
+
+  ChangeLogGroupTagFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: "Test only. Adds or removes a tag on an existing log group so the log group connector sees a TagResource or UntagResource event."
+      Role: !GetAtt ChangeLogGroupTagRole.Arn
+      Handler: "index.handler"
+      Runtime: "python3.14"
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import urllib.request
+
+          import boto3
+
+          LOGGER = logging.getLogger()
+          LOGGER.setLevel(logging.INFO)
+
+
+          def change_tag(props):
+              logs = boto3.client("logs")
+              # TagResource and UntagResource take the log group ARN without the trailing :*, which is the
+              # resourceArn the connector reads from the CloudTrail event.
+              arn = logs.describe_log_groups(logGroupNamePrefix=props["LogGroupName"])
+              match = [g for g in arn["logGroups"] if g["logGroupName"] == props["LogGroupName"]]
+              if not match:
+                  raise Exception(f"Log group {props['LogGroupName']} not found.")
+              group_arn = match[0]["arn"].removesuffix(":*")
+              key = props["TagKey"]
+              if props["Action"] == "Add":
+                  logs.tag_resource(resourceArn=group_arn, tags={key: props["TagValue"]})
+              else:
+                  logs.untag_resource(resourceArn=group_arn, tagKeys=[key])
+              tags = logs.list_tags_for_resource(resourceArn=group_arn).get("tags", {})
+              LOGGER.info("%s %s on %s, tags are now %s", props["Action"], key, group_arn, tags)
+              return {"LogGroupArn": group_arn, "Tags": json.dumps(tags, sort_keys=True)}
+
+
+          def handler(event, context):
+              LOGGER.info("Received %s request.", event.get("RequestType"))
+              physical_id = event.get("PhysicalResourceId", "ChangeLogGroupTag")
+              try:
+                  data = {}
+                  # Only Create changes a tag. Update and Delete leave the log group alone, the log group stack owns it.
+                  if event["RequestType"] == "Create":
+                      data = change_tag(event["ResourceProperties"])
+                      physical_id = f"{event['ResourceProperties']['Action']}-{event['ResourceProperties']['TagKey']}"
+                  send_response(event, context, "SUCCESS", physical_id, data)
+              except Exception as e:  # pylint: disable=W0703
+                  LOGGER.error("Failed: %s", e)
+                  send_response(event, context, "FAILED", physical_id, {}, str(e))
+
+
+          def send_response(event, context, status, physical_id, data, reason=None):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or "See the details in CloudWatch Log Stream: " + context.log_stream_name,
+                  "PhysicalResourceId": physical_id,
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data
+              }).encode("utf-8")
+              request = urllib.request.Request(event["ResponseURL"], data=body, method="PUT")
+              request.add_header("Content-Type", "")
+              request.add_header("Content-Length", len(body))
+              urllib.request.urlopen(request, timeout=30)
+
+  ChangeLogGroupTag:
+    Type: Custom::ChangeLogGroupTag
+    Properties:
+      ServiceToken: !GetAtt ChangeLogGroupTagFunction.Arn
+      LogGroupName: !Ref LogGroupName
+      TagKey: !Ref TagKey
+      TagValue: !Ref TagValue
+      Action: !Ref Action
+
+Outputs:
+  LogGroupTags:
+    Description: The tags the log group has after the change.
+    Value: !GetAtt ChangeLogGroupTag.Tags

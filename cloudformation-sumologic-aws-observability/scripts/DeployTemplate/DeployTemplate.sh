@@ -29,7 +29,7 @@ export parameters_path="${SCRIPT_DIR}/parameters-${ENV_NAME}.json"
 
 # Downloading the template to local for use. Remove the template with same name if already present.
 rm -f sumologic_observability_template.yaml
-aws s3 cp s3://sumologic-appdev-aws-sam-apps/aws-observability-versions/v3.0.0/templates/sumologic_observability.master.template.yaml sumologic_observability_template.yaml
+aws s3 cp s3://sumologic-appdev-aws-sam-apps/aws-observability-versions/v3.1.0/templates/sumologic_observability.master.template.yaml sumologic_observability_template.yaml
 
 # Build parameter overrides array from JSON file.
 # aws cloudformation deploy does not support file:// for --parameter-overrides in AWS CLI v2,

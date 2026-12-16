@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: "Version - v3.0.0. Note: Before deploying this template, please select the appropriate region. This CloudFormation template will automate the setup of the AWS Observability Solution. For more information on each parameter, please see the AWS Observability Setup Guide: https://help.sumologic.com/Observability_Solution/AWS_Observability_Solution/01_Deploy_and_Use_AWS_Observability/05_Deploy_AWS_Observability"
+Description: "Version - v3.1.0. Note: Before deploying this template, please select the appropriate region. This CloudFormation template will automate the setup of the AWS Observability Solution. For more information on each parameter, please see the AWS Observability Setup Guide: https://help.sumologic.com/Observability_Solution/AWS_Observability_Solution/01_Deploy_and_Use_AWS_Observability/05_Deploy_AWS_Observability"
 
 Metadata:
   cfn-lint:
@@ -73,6 +73,12 @@ Metadata:
           - Section8cELBLogsSourceUrl
           - Section8dELBS3LogsBucketName
           - Section8eELBS3BucketPathExpression
+
+      - Label:
+          default: "9. Lambda VPC Configuration for Sumo Logic API Allowlist"
+        Parameters:
+          - Section9aLambdaSubnetIdsSSMParameter
+          - Section9bLambdaSecurityGroupIdSSMParameter
 
       - Label:
           default: "AWS Marketplace Parameters (Don't edit below parameters)"
@@ -155,6 +161,11 @@ Metadata:
         default: "Amazon S3 Bucket Name"
       Section8eELBS3BucketPathExpression:
         default: "Path Expression for existing ELB logs"
+
+      Section9aLambdaSubnetIdsSSMParameter:
+        default: "SSM Parameter Name for Lambda Private Subnet IDs"
+      Section9bLambdaSecurityGroupIdSSMParameter:
+        default: "SSM Parameter Name for Lambda Security Group ID"
 
       MPS3BucketName:
         default: "S3 Bucket Name for nested templates"
@@ -385,6 +396,19 @@ Parameters:
     Description: "This is required in case the above existing bucket is already configured to receive ELB access logs. If this is blank, Sumo Logic will store logs in the path expression: *AWSLogs/*/elasticloadbalancing/*"
     Default: "classicloadbalancing/AWSLogs/*/elasticloadbalancing/*"
 
+  Section9aLambdaSubnetIdsSSMParameter:
+    Type: String
+    Description: "Used only when the Sumo Logic API allowlist is enabled. Full SSM parameter name holding the private subnet IDs (comma separated, routed to a NAT Gateway with an allowlisted Elastic IP) for the Lambda functions that call Sumo Logic APIs. This is the SSMPrivateSubnetIdsParameter output of static_outbound_ip.template.yaml. If both this and the security group parameter do not exist in this account and region, Lambda functions run without a VPC."
+    Default: "/sumologic/awso/network/private-subnet-ids"
+    AllowedPattern: "^(/[A-Za-z0-9_.-]+)+$"
+    ConstraintDescription: "Must be a full SSM parameter name starting with /, for example /sumologic/awso/network/private-subnet-ids."
+  Section9bLambdaSecurityGroupIdSSMParameter:
+    Type: String
+    Description: "Used only when the Sumo Logic API allowlist is enabled. Full SSM parameter name holding the security group ID for the Lambda functions, it must allow outbound tcp/443. This is the SSMSecurityGroupIdParameter output of static_outbound_ip.template.yaml."
+    Default: "/sumologic/awso/network/security-group-id"
+    AllowedPattern: "^(/[A-Za-z0-9_.-]+)+$"
+    ConstraintDescription: "Must be a full SSM parameter name starting with /, for example /sumologic/awso/network/security-group-id."
+
   MPS3BucketName:
     Type: String
     Default: "sumologic-appdev-aws-sam-apps"
@@ -395,7 +419,7 @@ Parameters:
     Description: "AWS Region where the S3 bucket for your copy of the nested templates is hosted."
   MPS3KeyPrefix:
     Type: String
-    Default: "aws-observability-versions/v3.0.0/templates/"
+    Default: "aws-observability-versions/v3.1.0/templates/"
     Description: "S3 key prefix that is used to simulate a folder for your copy of the nested templates."
 
 Conditions:
@@ -509,7 +533,7 @@ Mappings:
     NestedTemplate:
       MPS3BucketName: "sumologic-appdev-aws-sam-apps"
       MPS3BucketRegion: "us-east-1"
-      MPS3KeyPrefix: "aws-observability-versions/v3.0.0/templates/"
+      MPS3KeyPrefix: "aws-observability-versions/v3.1.0/templates/"
     CollectorDetails:
       CollectorNamePrefix: "aws-observability"
       CloudWatchMetricSourceCategory: "aws/observability/cloudwatch/metrics"
@@ -572,6 +596,168 @@ Mappings:
         bucketname: appdevzipfiles-ap-southeast-3
 
 Resources:
+  # Retrieve static outbound IP network details from SSM Parameter Store, if available
+  StaticIpConfigLookupRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W11
+            reason: "EC2 describe actions do not support resource level permissions."
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: NetworkConfigRetrieval
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameters
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section9aLambdaSubnetIdsSSMParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${Section9bLambdaSecurityGroupIdSSMParameter}"
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                Resource: '*'
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+
+  StaticIpConfigLookupFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W89
+            reason: "Lambda function only reads SSM and EC2 details, does not require VPC deployment."
+          - id: W58
+            reason: "CloudWatch Logs permissions are granted by AWSLambdaBasicExecutionRole managed policy."
+          - id: W92
+            reason: "Lambda function does not require reserved concurrency."
+    Properties:
+      Description: "A function to retrieve static outbound IP network details from SSM Parameter Store."
+      Role: !GetAtt StaticIpConfigLookupRole.Arn
+      Handler: "index.handler"
+      Runtime: "python3.14"
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import json
+          import logging
+          import os
+          import boto3
+          from urllib.request import build_opener, HTTPHandler, Request
+
+          LOGGER = logging.getLogger()
+          LOGGER.setLevel(logging.INFO)
+          NOT_CONFIGURED = {"VpcAttached": "No", "SubnetIds": "", "SecurityGroupId": "", "VpcId": ""}
+
+
+          def get_network_config(subnet_param, group_param):
+              if subnet_param == group_param:
+                  raise Exception("The subnet IDs and security group ID must use different SSM parameter names.")
+              ssm = boto3.client("ssm")
+              response = ssm.get_parameters(Names=[subnet_param, group_param])
+              values = {p["Name"]: p["Value"] for p in response.get("Parameters", [])}
+              # Both are written by static_outbound_ip.template.yaml. When neither exists the Lambda functions run
+              # without a VPC, when only one exists the configuration is incomplete.
+              missing = [name for name in (subnet_param, group_param) if not values.get(name)]
+              if len(missing) == 2:
+                  LOGGER.info("SSM parameters %s and %s not found, Lambda functions will not be attached to a VPC.",
+                              subnet_param, group_param)
+                  return NOT_CONFIGURED
+              if missing:
+                  raise Exception(f"Incomplete Lambda VPC configuration, SSM parameter {missing[0]} was not found. "
+                                  f"Redeploy static_outbound_ip.template.yaml or set both parameter names correctly.")
+              subnet_ids = [s.strip() for s in values[subnet_param].split(",") if s.strip()]
+              group_id = values[group_param].strip()
+              ec2 = boto3.client("ec2")
+              subnets = ec2.describe_subnets(SubnetIds=subnet_ids)["Subnets"]
+              vpc_ids = {s["VpcId"] for s in subnets}
+              if len(vpc_ids) != 1:
+                  raise Exception(f"Subnets {subnet_ids} must all belong to one VPC, found {sorted(vpc_ids)}.")
+              vpc_id = vpc_ids.pop()
+              for group in ec2.describe_security_groups(GroupIds=[group_id])["SecurityGroups"]:
+                  if group["VpcId"] != vpc_id:
+                      raise Exception(f"Security group {group['GroupId']} does not belong to VPC {vpc_id}.")
+              LOGGER.info("Attaching Lambda functions to VPC %s, subnets %s.", vpc_id, subnet_ids)
+              return {"VpcAttached": "Yes", "SubnetIds": ",".join(subnet_ids), "SecurityGroupId": group_id,
+                      "VpcId": vpc_id}
+
+
+          def handler(event, context):
+              LOGGER.info("Received %s request.", event.get("RequestType"))
+              try:
+                  if event["RequestType"] in ("Create", "Update"):
+                      props = event["ResourceProperties"]
+                      data = get_network_config(props["SubnetIdsParameter"], props["SecurityGroupIdParameter"])
+                  else:
+                      data = {}
+                  send_response(event, context, "SUCCESS", data)
+              except Exception as e:  # pylint: disable=W0703
+                  LOGGER.error("Failed: %s", e)
+                  send_response(event, context, "FAILED", {}, str(e))
+
+
+          def send_response(event, context, status, data, reason=None):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or "See the details in CloudWatch Log Stream: " + context.log_stream_name,
+                  "PhysicalResourceId": event.get("PhysicalResourceId", "NetworkConfigRetrieval"),
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data
+              }).encode("utf-8")
+              request = Request(event["ResponseURL"], data=body)
+              request.add_header("Content-Type", "")
+              request.add_header("Content-Length", len(body))
+              request.get_method = lambda: "PUT"
+              build_opener(HTTPHandler).open(request)
+
+  NetworkConfigRetrieval:
+    Type: Custom::NetworkConfigRetrieval
+    Properties:
+      ServiceToken: !GetAtt StaticIpConfigLookupFunction.Arn
+      SubnetIdsParameter: !Ref Section9aLambdaSubnetIdsSSMParameter
+      SecurityGroupIdParameter: !Ref Section9bLambdaSecurityGroupIdSSMParameter
+      TemplateVersion: !FindInMap [CommonData, NestedTemplate, MPS3KeyPrefix]
+      ParametersHash:
+        Fn::Base64: !Sub
+          - "${a}-${b}-${c}-${d}-${e}-${f}-${g}-${h}-${i}-${j}-${k}-${l}-${m}-${n}-${o}-${p}-${q}-${r}-${s}-${t}-${u}-${v}-${w}"
+          - a: !Ref Section2aAccountAlias
+            b: !Ref Section3aInstallObservabilityApps
+            c: !Ref Section4aCreateMetricsSourceOptions
+            d: !Ref Section4bMetricsNameSpaces
+            e: !Ref Section4cCloudWatchExistingSourceAPIUrl
+            f: !Ref Section4dAWSMetricsTagFilters
+            g: !Ref Section5aAutoEnableS3LogsALBResourcesOptions
+            h: !Ref Section5bALBCreateLogSource
+            i: !Ref Section5cALBLogsSourceUrl
+            j: !Ref Section5dALBS3LogsBucketName
+            k: !Ref Section6aCreateCloudTrailLogSource
+            l: !Ref Section6bCloudTrailLogsSourceUrl
+            m: !Ref Section6cCloudTrailLogsBucketName
+            n: !Ref Section7aCreateCloudWatchLogsSourceOptions
+            o: !Ref Section7bCloudWatchLogsSourceUrl
+            p: !Ref Section7cAutoSubscribeLogGroupsOptions
+            q: !Ref Section7dAutoSubscribeLogGroupPattern
+            r: !Ref Section7eAutoSubscribeLogGroupByTags
+            s: !Ref Section8aAutoEnableS3LogsELBResourcesOptions
+            t: !Ref Section8bELBCreateLogSource
+            u: !Ref Section8cELBLogsSourceUrl
+            v: !Ref Section8dELBS3LogsBucketName
+            w: !FindInMap [CommonData, NestedTemplate, MPS3KeyPrefix]
+
   # Retrieve secrets in provided secret ARN
   LambdaExecutionRoleSecretsRetrieval:
     Type: AWS::IAM::Role
@@ -822,7 +1008,7 @@ Resources:
       sumoOrgId:
           !Ref Section1dSumoLogicOrganizationId
       solutionName: 'AWSO'
-      solutionVersion: 'v3.0.0'
+      solutionVersion: 'v3.1.0'
       deploymentSource: 'cloudFormation'
       TelemetryEndpoint: "https://endpoint1.collection.us2.sumologic.com/receiver/v1/http/ZaVnC4dhaV1S68eao6UYB3LFtqQ7ur1xYlT1EHCfXdhvi6uPNc0aUXIpvq5i_aHewOp5xxxwnGZ5MmSWDR6qV5td4exMM4pZE4Tk6rqKvgextLx7I6IRpg=="
       scanInterval: 60
@@ -910,6 +1096,8 @@ Resources:
             - "/*.log"
         ELBLogsSourceName: !Sub "classic-lb-logs-${AWS::Region}"
         ELBLogsSourceCategory: !FindInMap [CommonData, CollectorDetails, ELBLogsSourceCategory]
+        LambdaSubnetIds: !GetAtt NetworkConfigRetrieval.SubnetIds
+        LambdaSecurityGroupIds: !GetAtt NetworkConfigRetrieval.SecurityGroupId
         ALBLogsSourceApiUrl: !If [ create_alb_logs_source, "", !Ref Section5cALBLogsSourceUrl ]
         ELBLogsSourceApiUrl: !If [ create_elb_logs_source, "", !Ref Section8cELBLogsSourceUrl ]
         CloudTrailLogsSourceApiUrl: !If [ create_cloudtrail_logs_source, "", !Ref Section6bCloudTrailLogsSourceUrl ]
@@ -993,3 +1181,11 @@ Resources:
               u: !Ref Section8cELBLogsSourceUrl
               v: !Ref Section8dELBS3LogsBucketName
               w: !FindInMap [CommonData, NestedTemplate, MPS3KeyPrefix]
+
+Outputs:
+  LambdaVpcAttached:
+    Description: "Yes when the Lambda functions calling Sumo Logic APIs are attached to the VPC found in the SSM parameters, otherwise No. The static outbound IP to add to the Sumo Logic API allowlist is the IP shown in the SSMNatPublicIpParameter output of static_outbound_ip.template.yaml."
+    Value: !GetAtt NetworkConfigRetrieval.VpcAttached
+  LambdaSubnetIds:
+    Description: "Private subnet IDs used by the Lambda functions calling Sumo Logic APIs. Empty when they run without a VPC."
+    Value: !GetAtt NetworkConfigRetrieval.SubnetIds
