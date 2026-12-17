@@ -53,6 +53,8 @@ Phase 13: Patch Roles     → Assume execution role per account; patch Sumo sour
 Phase 14: Report          → Summary: accounts, regions, FERs renamed, sources patched
 ```
 
+> **Select mode runs a rolling flow.** In `select` mode the order is: 1–5 → 8 → 9 → 10 → **Phase R** → 12 → 14. Phases 6, 11 and 13 run **per instance** inside Phase R (see below) instead of as batches. `all` mode keeps the batch flow shown above.
+
 > **Note on Phase 7**: An earlier design included a separate "Delete StackSet" phase. This was removed. Phase 10 either updates the existing StackSet in-place (`all` mode + no `-n`) or creates a new StackSet (`-n` provided, or `select` mode). Phase numbers 8–14 were kept as-is to preserve resume compatibility with existing state files.
 
 ---
@@ -236,6 +238,30 @@ When `delete-stack-instances` ends in a non-SUCCEEDED state, the helper separate
 
 ---
 
+## Phase R: Rolling Migrate (select mode only)
+
+Select mode always writes v3.0.0 into a **separate** StackSet, so the old StackSet's template never changes and there is no reason to remove every instance up front. Phase R migrates one `(account, region)` at a time:
+
+| Step | Action | Notes |
+|------|--------|-------|
+| R1 | `delete-stack-instances --no-retain-stacks` for exactly that account and region on the old StackSet | On failure runs `_cleanup_failed_delete_instances`; skipped if the instance is already gone |
+| R2 | `create-stack-instances` in the new StackSet (`_create_instance`) with alias and bucket overrides | Skipped if the v3 instance is already `CURRENT`; a v3 instance in any other status stops the run |
+| R3 | `_patch_roles_instance` — patch Sumo source `roleARN`s for that account/region | Assumes the execution role per call, so credentials are never older than one instance |
+| R4 | `_verify_instance` — read the sources back and run the post-migration checks (see Phase 13b) | Warns only; never aborts the run |
+| R5 | Save `instance_progress[account/region] = done` and the instance's elapsed time | Used by `--resume` and by the report |
+
+**Downtime per instance** is R1→R3 for that instance only (about 20–25 minutes; the R4 verification runs after collection has resumed and is not counted), independent of how many instances are selected. Total run time is about the same as the batch flow.
+
+**Failure handling:** if R1 or R2 fails, the script records the instance in `failed_instances`, saves state, prints the resume command and exits. It does not continue, so one broken migration cannot take down more accounts. Instances not yet reached stay untouched in the old StackSet on v2.x.
+
+**Resume:** `instance_progress` records `deleted`, `created` or `done` per instance. Before R1 and R2 the script waits for any `RUNNING` StackSet operation left behind by a killed run, then checks whether the work is already done.
+
+**Ordering note:** FER and metric-rule cleanup (Phases 8, 9) run before Phase R. With `--install-apps Yes`, FERs are disabled until the first v3 instance recreates them, so unmigrated v2 instances have no field extraction for roughly the first instance's migration time.
+
+**Cross-product fix:** the batch Phase 6 passes unique accounts × unique regions, which can include instances that were never selected (and never got `RemoveOnDeleteStack=false`). Phase R deletes exact instances, so this cannot happen in select mode. Batch Phase 6 (all mode) is unchanged.
+
+---
+
 ## Phase 8: FER Cleanup (org-level, runs once)
 
 ### What it does
@@ -365,9 +391,37 @@ When both CF (`SumoLogicHostedCollector.PhysicalResourceId`) and the Sumo API re
 
 ---
 
+## Phase 13b: Verify Sources (`verify_sources`)
+
+Phase 13 logs "Patched" when Sumo returns HTTP 200, but nothing used to read the sources back. Phase 13b runs the same post-migration checks as `MigrateAWSOStackToV300.sh` Phase 10, for every `(account, region)`, plus an explicit role-ARN check. In `select` mode the same checks run per instance as step **R4** of Phase R, and this phase is skipped. It also runs after `--patch-roles-only`.
+
+| # | Check | Result |
+|---|-------|--------|
+| V1 | All stack resources are `CREATE_COMPLETE` / `UPDATE_COMPLETE` | Warning lists the incomplete resources |
+| V2 | **Role ARN**: every in-region source with `thirdPartyRef` (and an enabled source type) has `roleARN == new v3 SumoLogicSourceRole` | `✓` or a warning naming each stale source and its current ARN |
+| V3 | In-region sources are `alive` | `alive/total` |
+| V4 | Bucket policy allows `cloudtrail.amazonaws.com` and `delivery.logs.amazonaws.com` | Per ALB / CloudTrail / ELB bucket |
+| V5 | Bucket has an `s3:ObjectCreated` SNS notification and the topic still exists (not the deleted v2.x topic) | Per bucket |
+| V6 | A CloudTrail trail writes to the CloudTrail bucket and `IsLogging=true` | Per trail |
+
+Buckets come from `ACCOUNT_BUCKET_MAP["account/region"]`; all calls use the member-account credentials from `_resolve_instance_ctx`, the same context `_patch_roles_instance` uses.
+
+**Checks only warn.** A stale role ARN does not fail the run, because Sumo can lag. It is listed in the report; re-run `--patch-roles-only` to patch and re-verify. Every line is tagged `[VERIFY]`:
+
+```
+>>> [VERIFY] [2026-11-25 12:16:02] 111122223333/us-east-1: checking stack, Sumo sources and S3/CloudTrail wiring
+[INFO]  [VERIFY]   111122223333/us-east-1: all stack resources complete ✓
+[INFO]  [VERIFY]   111122223333/us-east-1: Role ARN — 3/3 source(s) use arn:aws:iam::111122223333:role/... ✓
+[WARN]  [VERIFY] 111122223333/eu-west-1: Role ARN stale — cloudtrail-logs-eu-west-1 (arn:...:role/old) (expected arn:...)
+```
+
+State: `verify_results: {role_ok, warnings, stale[]}`. `grep '\[VERIFY\]' awso_stackset_migration_*.log` lists all verify output.
+
+---
+
 ## Phase 14: Report
 
-Prints a summary: old and new StackSet names, home region, template version, account/region/instance counts, FERs renamed, sources patched, log file path.
+Prints a summary (including the role-ARN check result, stale sources and verify warning count): old and new StackSet names, home region, template version, account/region/instance counts, FERs renamed, sources patched, log file path.
 
 ---
 
@@ -390,15 +444,20 @@ Prints a summary: old and new StackSet names, home region, template version, acc
   },
   "phases_completed":    ["validate", "enumerate", "map_params", "confirm", "update_rod", "delete_instances", "fer_cleanup", "metric_rules"],
   "failed_instances":    [],
+  "instance_progress":   {"222222222222/us-east-1": "done", "222222222222/eu-west-1": "deleted"},
+  "verify_results":      {"role_ok": 2, "warnings": 1, "stale": ["222222222222/eu-west-1  cloudtrail-logs-eu-west-1 (arn:aws:iam::222222222222:role/old)"]},
+  "instance_timing":     {"222222222222/us-east-1": {"start": 1788000000, "end": 1788001375, "seconds": 1375}},
   "admin_role_arn":      "arn:aws:iam::111111111111:role/AWSCloudFormationStackSetAdministrationRole",
   "execution_role_name": "AWSCloudFormationStackSetExecutionRole"
 }
 ```
 
-`new_stackset_name` is empty string when `all` mode without `-n`. `migration_mode` defaults to `"all"` on load if absent (backwards-compatible with older state files).
+`instance_progress` and `instance_timing` are only populated in select mode and default to `{}` when absent (backwards-compatible with older state files). `new_stackset_name` is empty string when `all` mode without `-n`. `migration_mode` defaults to `"all"` on load if absent (backwards-compatible with older state files).
 
 ### Phase tokens
 Each phase writes its name to `phases_completed` on success. The `_phase_done "<name>"` guard at the top of each phase function returns early if the token is present — making every phase idempotent on resume.
+
+`rolling_migrate` is the phase token for Phase R. `--from-phase rolling_migrate` re-enters the loop and keeps `instance_progress`, so it continues at the current instance rather than starting over.
 
 ### Auto-resume
 If `--state-file` points to an existing file and `--resume` was not explicitly passed, the script automatically enables resume mode and logs a warning. This prevents accidentally overwriting a valid state file with empty data from a fresh run.
@@ -487,6 +546,64 @@ If `--state-file` points to an existing file and `--resume` was not explicitly p
 
 ---
 
+## Log Output
+
+Console output is colour-coded; the log file (`awso_stackset_migration_<timestamp>.log`) has the same text with colour codes stripped. Every line carries a `[YYYY-MM-DD HH:MM:SS]` timestamp.
+
+| Helper | Colour | Used for |
+|--------|--------|----------|
+| `log_info` / `log_warn` / `log_error` | green / yellow / red | Normal messages, warnings, errors |
+| `log_phase` | blue banner | Start of each phase |
+| `log_instance` | magenta `████` banner | Start and end of each instance in Phase R |
+| `log_step TAG msg` | cyan `>>>` line | Phase R steps `R1`–`R5` |
+| `log_skip phase reason` | yellow `>>> [SKIP]` line | Any skipped phase, with the reason |
+| `[VERIFY]` tag | cyan / green / yellow | Post-migration verification output (Phase 13b, step R4) |
+
+### Phase R (select mode)
+
+```
+████ INSTANCE 1/3: 111122223333/us-east-1 — START ████
+>>> [R1] [2026-11-25 11:53:41] 111122223333/us-east-1: DELETE v2 instance from 'SUMO-LOGIC-AWS-OBSERVABILITY' (downtime starts)
+>>> [R1] [2026-11-25 11:58:02] 111122223333/us-east-1: DONE — v2 instance deleted
+>>> [R2] [2026-11-25 11:58:02] 111122223333/us-east-1: CREATE v3 instance in 'sumologic-awso-v300'
+>>> [R2] [2026-11-25 12:14:30] 111122223333/us-east-1: DONE — v3 instance created
+>>> [R3] [2026-11-25 12:14:30] 111122223333/us-east-1: PATCH Sumo source role ARNs
+>>> [R3] [2026-11-25 12:15:10] 111122223333/us-east-1: DONE — source role ARNs patched (downtime ends)
+>>> [R4] [2026-11-25 12:15:10] 111122223333/us-east-1: VERIFY role ARNs, source health, S3 wiring and CloudTrail
+>>> [R5] [2026-11-25 12:15:40] 111122223333/us-east-1: SAVED progress=done, downtime 21m 29s
+████ INSTANCE 1/3: 111122223333/us-east-1 — COMPLETE ████
+```
+
+Downtime for an instance is the time between the `R1` start line and the `R3` DONE line.
+
+### Skipped phases
+
+```
+>>> [SKIP] [2026-11-25 12:20:01] phase 'update_rod': already completed in a previous run (state file) — not re-running
+>>> [SKIP] [2026-11-25 12:20:02] phase 'fer_cleanup': --install-apps No: v3.0.0 will not create FERs, so no cleanup needed
+>>> [SKIP] [2026-11-25 12:20:02] phase 'metric_rules': --install-apps No: v3.0.0 will not create Metric Rules, so no cleanup needed
+>>> [SKIP] [2026-11-25 12:20:03] phase 'delete_instances': select mode: instances are deleted one at a time inside rolling_migrate (R1)
+>>> [SKIP] [2026-11-25 12:20:03] phase 'rolling_migrate': all mode: uses the batch delete -> create -> patch flow
+>>> [SKIP] [2026-11-25 12:20:04] phase 'rolling_migrate': [2/5] 111122223333/us-east-1 already migrated (instance_progress=done)
+```
+
+| Skip reason | Phases |
+|-------------|--------|
+| Already completed in a previous run (`--resume`) | Any phase in `phases_completed` |
+| `--install-apps No` | `fer_cleanup`, `metric_rules` |
+| Select mode uses Phase R instead | `delete_instances`, `create_instances`, `patch_role_arns` |
+| All mode uses the batch flow instead | `rolling_migrate` |
+| Instance already migrated on resume | `rolling_migrate` (per instance) |
+
+Useful searches:
+
+```bash
+grep '\[R[1-5]\]' awso_stackset_migration_*.log   # Phase R steps
+grep '\[SKIP\]'   awso_stackset_migration_*.log   # every skipped phase
+```
+
+---
+
 ## Key Helpers
 
 ### Logging functions
@@ -507,6 +624,11 @@ Implemented via a `_ts()` helper (`date '+%Y-%m-%d %H:%M:%S'`) called inline in 
 | `_select_instances()` | Prompts `all/select`; sets `MIGRATION_MODE` and defaults `NEW_STACKSET_NAME` if needed; shows version table; auto-excludes v3.x (Migrated) and unsupported/unknown (Unsupported); auto-includes eligible in `all` mode, prompts `[y/n]` in `select` mode |
 | `_capture_buckets_for_account(account)` | Assumes execution role; resolves alias from deployed stack, reconciles collector ID with Sumo API (with mismatch prompt), captures per-region bucket names |
 | `_cleanup_failed_delete_instances(op_id)` | Recovers FAILED (retain+delete) and CANCELLED (per-account retry) instances after a failed delete operation |
+| `_delete_instance(account, region)` | Select mode: delete exactly one instance from the old StackSet, with automatic cleanup and a confirm-gone check |
+| `_create_instance(account, region)` | Create one v3 instance with alias and bucket overrides; returns 1 on failure |
+| `_resolve_instance_ctx(account, region)` | Assume the execution role and resolve stack, new role ARN, collector and enabled source types into `CTX_*` globals |
+| `_patch_roles_instance(account, region)` | Patch source `roleARN`s for one instance (uses `_resolve_instance_ctx`) |
+| `_verify_instance(account, region)` | Run checks V1–V6 for one instance and update the `VERIFY_*` counters |
 | `_delete_stack_with_retain(stack, region, creds)` | Cross-account delete of a stuck stack using `--retain-resources` |
 | `_fetch_all_fers()` | Paginates `GET /api/v1/extractionRules?limit=1000` |
 | `_save_state()` / `_load_state()` | Serialize/deserialize all runtime globals to/from JSON state file |
@@ -548,7 +670,7 @@ AWSO_FER_COUNT=17
 
 ## Known Limitations
 
-1. **Sequential instance creation in Phase 11**: One `create-stack-instances` call per (account, region) pair, each polled to completion before the next. Duration scales with the total number of instances.
+1. **Sequential instance creation**: Instances are migrated one after another, so total run time scales with the number of instances. In `select` mode each instance is only down for its own migration (Phase R); in `all` mode every instance is down from Phase 6 until its Phase 11 create and the Phase 13 patch.
 2. **Execution role trust required**: Phase 13 assumes the execution role in each member account. If the trust policy does not allow assumption, role patching is skipped for that account with a warning.
 3. **FER and metric-rule cleanup is org-wide**: If the same Sumo org is used for both StackSet and standalone AWSO stacks, ensure standalone stacks are also migrated before FER names are reused.
 4. **No rollback**: Once instances are deleted, the old v2.x stack configuration is gone. The state file and `--resume` enable forward recovery only.
