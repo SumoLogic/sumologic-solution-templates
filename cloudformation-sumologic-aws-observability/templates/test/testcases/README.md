@@ -7,9 +7,13 @@
 | **`common/`** | No CW log source dependency — LB auto-enable, existing sources, apps-only, nothing-to-install | `nothing_to_install`, `only_apps_install`, `existing_cloudtrail_alb_source`, `existing_cloudtrail_elb_source`, `permission_checker`, `s3_bucket_retention`, `alb_auto_enable_existing`, `elb_auto_enable_existing`, `existing_source_with_alb_bucket`, `existing_source_with_elb_bucket`, `alb_new_elb_existing`, `elb_new_alb_existing`, `all_existing_buckets`, `all_existing_source_urls`, `all_same_existing_bucket`, `mixed_new_existing_bucket` |
 | **`kf/`** | Kinesis Firehose log source — **recommended path** | `default_param_no_alias_and_csv`, `default_param_no_cloudtrail_invalid_mapping_csv`, `default_param_no_cloudtrail_valid_mapping_csv`, `kinesis_firehose_all_sources`, `kinesis_firehose_all_sources_no_apps`, `only_cloudtrail_with_loggroup_tags`, `remove_on_delete_false`, `create_source_existing_bucket_existing_sources`, `no_metrics_source`, `kf_logs_subscribe_new_only`, `kinesis_existing_source_urls` |
 | **`cw/`** | CloudWatch Lambda Forwarder log source — legacy | `cw_metrics_lambda_log_forwarder`, `no_cloudtrail`, `existing_cloudtrail_bucket`, `tag_filters_for_cw_metric_source_with_custom_namespaces` |
-| **`migrate/v3_0/`** | Stack migration from older AWSO versions to v3.0.0 (the folder name predates 3.1.0; the other cases deploy 3.1.0) | `v2_12_to_v3_0_all_sources`, `v2_13_to_v3_0_all_sources`, `v2_14_to_v3_0_all_sources`, `v2_15_to_v3_0_all_sources` |
+| **`migrate/v3_0/`** | Stack migration from older AWSO versions to v3.0.0 | `v2_12_to_v3_0_all_sources`, `v2_13_to_v3_0_all_sources`, `v2_14_to_v3_0_all_sources`, `v2_15_to_v3_0_all_sources` |
+| **`migrate/v3_1/`** | Stack migration from older AWSO versions to v3.1.0 | `v2_12_to_v3_1_all_sources`, `v2_13_to_v3_1_all_sources`, `v2_14_to_v3_1_all_sources`, `v2_15_to_v3_1_all_sources` |
 | **`static_ip/`** | Sumo Logic API allowlist — AWSO Lambda functions in a VPC behind a NAT Gateway with a static IP | `no_static_ip`, `new_vpc_cf_default`, `new_vpc_cf_eip`, `new_vpc_cf_default_apps`, `new_vpc_ssm_custom_names`, `existing_vpc_cf_ids`, `existing_vpc_ssm_vpcid_only`, `existing_vpc_ssm_all` |
 | **`upgrade_update/update/v3_0/`** | In-place stack updates on v3.0.0 — parameter changes, source type switches | `account_alias_update`, `add_apps_on_update`, `add_cloudtrail_source`, `alb_enable_mode_new_to_both`, `cw_metrics_to_kf_metrics`, `disabled_telemetry`, `enable_telemetry`, `lambda_to_kf_logs`, `namespace_update` |
+| **`upgrade_update/upgrade/v3_1/`** | In-place upgrade of a v2.x stack to v3.1.0 (`UpgradeTemplatePath`) | `v2_12_to_v3_1_all_sources`, `v2_13_to_v3_1_all_sources`, `v2_14_to_v3_1_all_sources`, `v2_15_to_v3_1_all_sources` |
+| **`upgrade_update/v3_1/`** | Upgrade to v3.1.0 and change a parameter in the same case (update_upgrade) | `v3_0_disabled_telemetry` |
+| **`upgrade_update/update/v3_1/`** | The same nine in-place updates, run on v3.1.0 | the same nine cases, with their own aliases |
 
 ---
 
@@ -49,7 +53,7 @@
 | **CW Logs Source** | KinesisFirehoseLogsSource | KinesisFirehoseLogsSource |
 | **Apps** | Yes | Yes |
 | **Auto-Subscribe Dest** | Kinesis | Kinesis |
-| **Difference** | — | Nearly identical to baseline. Same assertion structure. |
+| **Difference** | — | Nearly identical to baseline. Same assertion structure. The `OutputsCheck` also asserts `CreateCommonResources.CommonCloudTrailName` (trail created with a new bucket). |
 
 ### `cw_metrics_lambda_log_forwarder`
 
@@ -108,7 +112,7 @@
 | **Apps** | Yes | No |
 | **CommonS3Bucket** | Created | **Not created** (all Create*Bucket=No) |
 | **New Resources** | — | `ALBExistingBucketPolicy`, `ELBExistingBucketPolicy`, `CloudTrailExistingBucketPolicy`, `CommonCloudTrail` |
-| **Difference** | — | All three bucket flags=No with non-empty bucket names. Tests `Custom::AddBucketPolicy` for all services and `CommonCloudTrail` pointing at existing bucket |
+| **Difference** | — | All three bucket flags=No with non-empty bucket names. Tests `Custom::AddBucketPolicy` for all services and `CommonCloudTrail` pointing at existing bucket. The `OutputsCheck` also asserts `CreateCommonResources.CommonCloudTrailName`, the trail name (`Aws-Observability-<alias>-<first part of the stack id>`), which exists only when the stack creates a trail. |
 
 ### `all_existing_source_urls`
 
@@ -492,6 +496,40 @@
 
 Parameter renames handled during migration (old → new): `Section9a→Section8a` (ELB auto-enable), `Section7aLambda→Section7a` (CW logs), `Section10a/b` (app install location) removed.
 
+## Migrate Test Cases (`migrate/v3_1/`)
+
+> Same flow as `migrate/v3_0/`, but the stack is migrated to v3.1.0 (`MigrateTemplatePath` points at the v3.1.0 master template). The 3.1.0 template adds the static outbound IP parameters (`Section9a`/`Section9b`, left at their defaults here, so no VPC is attached). The old `Section9*` ELB parameters are still renamed to `Section8*`. Each case uses its own alias so the cases can run side by side.
+
+| Test Case | From Version | Alias | ALB | ELB | CloudTrail | Metrics | CW Logs |
+|---|---|---|---|---|---|---|---|
+| `v2_12_to_v3_1_all_sources` | v2.12 | mgr2120310 | Both | Both | Yes | KF | KF |
+| `v2_13_to_v3_1_all_sources` | v2.13 | mgr2130310 | Both | Both | Yes | KF | KF |
+| `v2_14_to_v3_1_all_sources` | v2.14 | mgr2140310 | Both | Both | Yes | KF | KF |
+| `v2_15_to_v3_1_all_sources` | v2.15 | mgr2150310 | Both | Both | Yes | KF | KF |
+
+---
+
+## Upgrade Test Cases (`upgrade_update/upgrade/v3_1/`)
+
+> Each case deploys a v2.x stack (`TemplatePath`), then upgrades the same stack in place to v3.1.0 (`UpgradeTemplatePath`) without deleting it. Same sources and assertions as `migrate/v3_1/`. Suite: `upgrade_v3_1_testsuite.yaml`.
+
+| Test Case | From Version | Alias | ALB | ELB | CloudTrail | Metrics | CW Logs |
+|---|---|---|---|---|---|---|---|
+| `v2_12_to_v3_1_all_sources` | v2.12 | upg120310 | Both | Both | Yes | KF | KF |
+| `v2_13_to_v3_1_all_sources` | v2.13 | upg130310 | Both | Both | Yes | KF | KF |
+| `v2_14_to_v3_1_all_sources` | v2.14 | upg140310 | Both | Both | Yes | KF | KF |
+| `v2_15_to_v3_1_all_sources` | v2.15 | upg150310 | Both | Both | Yes | KF | KF |
+
+---
+
+## Update-Upgrade Test Cases (`upgrade_update/v3_1/`)
+
+> Each case deploys an older version, upgrades the same stack in place to v3.1.0 (`UpgradeTemplatePath`), and changes a parameter (`UpdateParameters`) in the same case. Suite: `upgrade_update_v3_1_testsuite.yaml`.
+
+| Test Case | From Version | Alias | Initial Deploy | Upgrade + Update | What It Tests |
+|---|---|---|---|---|---|
+| `v3_0_disabled_telemetry` | v3.0.0 | upg31t1 | ALB Existing, **Telemetry=true**, existing S3 + CW log source | v3.1.0 template, **Telemetry=false** | Telemetry can be turned off as part of the 3.0.0 to 3.1.0 upgrade |
+
 ---
 
 ## Update Test Cases (`upgrade_update/update/v3_0/`)
@@ -509,6 +547,24 @@ Parameter renames handled during migration (old → new): `Section9a→Section8a
 | `enable_telemetry` | updatetl | CW Metrics, **Telemetry=false**, no ALB/ELB/CloudTrail | **Telemetry=true** | Telemetry can be enabled mid-lifecycle |
 | `lambda_to_kf_logs` | updatelf | ALB+ELB New, **Lambda Log Forwarder**, CW Metrics | **KF Log Source** | CW logs source swap: Lambda Forwarder → Kinesis Firehose |
 | `namespace_update` | updatens | CloudTrail, CW Metrics (3 namespaces) | CW Metrics (**5 namespaces**) | Namespace list expansion updates metrics source subscription filters |
+
+---
+
+## Update Test Cases (`upgrade_update/update/v3_1/`)
+
+> Same updates as `v3_0`, deployed and updated on the v3.1.0 template. Suite: `update_v3_1_testsuite.yaml`. Aliases are `u31xx` so both sets can run in one account. `account_alias_update` goes `u31aa1` → `u31aa2`.
+
+| Test Case | Alias | Initial Deploy | Update Change | What It Tests |
+|---|---|---|---|---|
+| `account_alias_update` | u31aa1 | ALB+ELB New, CloudTrail, KF metrics+logs, Apps=No, Tags | Same but AccountAlias changes | Alias rename propagates to source names and collector |
+| `add_apps_on_update` | u31ap | ALB+ELB New, CloudTrail, KF metrics+logs, Apps=**No** | Apps=**Yes** | Apps install correctly on stack update |
+| `add_cloudtrail_source` | u31ct | ALB+ELB New, **CloudTrail=No**, KF metrics+logs | **CloudTrail=Yes** | CloudTrail source + bucket added mid-lifecycle |
+| `alb_enable_mode_new_to_both` | u31ab | ALB=**New**, ELB=New, CloudTrail, KF metrics+logs | ALB=**Both** | ALB auto-enable mode switch from New to Both (adds Existing path) |
+| `cw_metrics_to_kf_metrics` | u31cm | ALB+ELB New, CloudTrail, **CW Metrics**, KF logs | **KF Metrics** | Metrics source swap: CloudWatch polling → Kinesis Firehose |
+| `disabled_telemetry` | u31t1 | ALB Existing, **Telemetry=true**, existing S3+CW log src | **Telemetry=false** | Telemetry can be disabled mid-lifecycle |
+| `enable_telemetry` | u31tl | CW Metrics, **Telemetry=false**, no ALB/ELB/CloudTrail | **Telemetry=true** | Telemetry can be enabled mid-lifecycle |
+| `lambda_to_kf_logs` | u31lf | ALB+ELB New, **Lambda Log Forwarder**, CW Metrics | **KF Log Source** | CW logs source swap: Lambda Forwarder → Kinesis Firehose |
+| `namespace_update` | u31ns | CloudTrail, CW Metrics (3 namespaces) | CW Metrics (**5 namespaces**) | Namespace list expansion updates metrics source subscription filters |
 
 ---
 
