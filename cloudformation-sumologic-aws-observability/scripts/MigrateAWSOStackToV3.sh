@@ -2,31 +2,34 @@
 set -euo pipefail
 
 # ============================================================
-# AWSO Migration Script: v2.x → v3.0.0
+# AWSO Migration Script: v2.x → v3
 # ============================================================
 # Automates the validated migration path:
-#   Phase 1:  Validate prerequisites and stack state
-#   Phase 2:  Capture collector, sources, and S3 bucket names from Sumo
-#   Phase 3:  Map v2.x parameters to v3.0.0 format
-#   Phase 4:  Confirm all details + v3.0.0 params + destructive actions (user approval gate)
-#   Phase 5:  Ensure RemoveOnDeleteStack=false (stack update)
-#   Phase 6:  Delete v2.x stack (normal → force on bucket failure)
-#   Phase 7:  FER cleanup (rename+disable 17 AWSO FERs)
-#   Phase 8:  Metric rules cleanup (delete 4 AWSO metric rules)
-#   Phase 9:  Deploy v3.0.0 stack with mapped parameters
-#   Phase 10: Verify deployment and Sumo Logic sources
-#   Phase 11: Patch Sumo source roleARNs to the new v3.0.0 IAM role
-#   Phase 12: Report summary
+#   Phase 0:  Validate prerequisites and stack state
+#   Phase 1:  Capture collector, sources, and S3 bucket names from Sumo
+#   Phase 2:  Map v2.x parameters to v3 format
+#   Phase 3:  Confirm all details + v3 params + destructive actions (user approval gate)
+#   Phase 4:  Ensure RemoveOnDeleteStack=false (stack update)
+#   Phase 5:  Delete v2.x stack (normal → force on bucket failure)
+#   Phase 6:  FER cleanup (rename+disable 17 AWSO FERs)
+#   Phase 7:  Metric rules cleanup (delete 4 AWSO metric rules)
+#   Phase 8:  Deploy v3 stack with mapped parameters
+#   Phase 9: Verify deployment and Sumo Logic sources
+#   Phase 10: Patch Sumo source roleARNs to the new v3 IAM role
+#   Phase 11: Report summary
 #
 # Dependencies: bash, aws cli, jq, curl
 
 SCRIPT_VERSION="1.0.0"
-V300_TEMPLATE_URL="https://sumologic-appdev-aws-sam-apps.s3.us-east-1.amazonaws.com/aws-observability-versions/v3.0.0/templates/sumologic_observability.master.template.yaml"
+# The target template. Everything below that names the version reads it from this url, so a later release changes one line.
+V3_TEMPLATE_URL="https://sumologic-appdev-aws-sam-apps.s3.us-east-1.amazonaws.com/aws-observability-versions/v3.1.0/templates/sumologic_observability.master.template.yaml"
+TARGET_VERSION=$( echo "$V3_TEMPLATE_URL" | sed -nE 's#.*/aws-observability-versions/(v[0-9]+(\.[0-9]+)*)/.*#\1#p' )
+[[ -n "$TARGET_VERSION" ]] || { echo "Cannot read the version from V3_TEMPLATE_URL=${V3_TEMPLATE_URL}"; exit 1; }
 UPDATE_TIMEOUT=1800   # 30 minutes (large stacks with many nested stacks take time)
 DELETE_TIMEOUT=1800   # 30 minutes
 CREATE_TIMEOUT=2700   # 45 minutes
 POLL_INTERVAL=30
-AWSO_FER_COUNT=17     # number of FERs v3.0.0 will try to create
+AWSO_FER_COUNT=17     # number of FERs v3 will try to create
 
 # Exact AWSO FER names — only these are touched, never user-created FERs
 AWSO_FER_NAMES=(
@@ -85,11 +88,11 @@ AWS_PROFILE="default"
 INSTALL_APPS="Yes"
 DRY_RUN=false
 RESUME=false
-RESUME_PARAMS_FILE=""
+STATE_FILE=""
 PATCH_ROLES_ONLY=false
 
 # ---- Runtime globals ----
-LOG_FILE="/dev/null"   # overwritten in main() once STACK_NAME is known
+LOG_FILE="/dev/null"   # set in main(): ./awso_stack_migration_<ts>.log
 TEMP_PARAM_FILE=""
 PERSIST_PARAM_FILE=""
 SUMO_API_URL=""
@@ -130,19 +133,19 @@ Required (normal run):
   -r REGION            AWS region (e.g. us-east-1, us-west-2)
 
 Required (resume run):
-  --resume             Resume from Phase 7 (cleanup + deploy), skipping phases 1-6
-  --params-file PATH   Path to the saved params JSON (printed when FER limit is exceeded)
-  -n NEW_STACK_NAME    v3.0.0 stack name to deploy (required for resume)
+  --resume             Resume from Phase 6 (cleanup + deploy), skipping phases 0-5
+  --state-file PATH    State file written by a previous run (printed when the FER limit is exceeded)
+  -n NEW_STACK_NAME    ${TARGET_VERSION} stack name to deploy (required for resume)
   -d -i -k -o -r       Still required for credential validation
 
 Required (patch-roles-only run):
-  --patch-roles-only   Re-run Phase 11 only: patch Sumo source roleARNs to the v3.0.0 IAM role
-  -n NEW_STACK_NAME    Deployed v3.0.0 stack name whose IAM role will be patched
+  --patch-roles-only   Re-run Phase 10 only: patch Sumo source roleARNs to the ${TARGET_VERSION} IAM role
+  -n NEW_STACK_NAME    Deployed ${TARGET_VERSION} stack name whose IAM role will be patched
   -d -i -k -o -r       Required for credential validation
 
 Optional:
   -v AWSO_VERSION      AWSO version: 2.15, 2.14, 2.13, 2.12 (auto-detected if omitted)
-  -n NEW_STACK_NAME    v3.0.0 stack name (defaults to STACK_NAME for normal runs)
+  -n NEW_STACK_NAME    ${TARGET_VERSION} stack name (defaults to STACK_NAME for normal runs)
   -p AWS_PROFILE       AWS CLI profile (default: default)
   --install-apps YES|NO  Override the v2.x stack's Install Apps setting (default: inherited from v2.x stack)
   --dry-run            Show mapped parameters without making any changes
@@ -157,9 +160,9 @@ Examples:
 
   # Resume after manual FER cleanup
   $0 --resume -d kr -i suXXXXX -k XXXXX -o 0000000000000004 -r us-west-2 \\
-    -n my-awso-stack --params-file ./migration_params_my-awso-stack_20260703_120000.json
+    -n my-awso-stack --state-file ./awso_stack_migration_20260703_120000.json
 
-  # Patch source role ARNs only (v3.0.0 stack already deployed)
+  # Patch source role ARNs only (v3 stack already deployed)
   $0 --patch-roles-only -d kr -i suXXXXX -k XXXXX -o 0000000000000004 \\
     -n my-awso-stack -r us-west-2
 
@@ -323,7 +326,7 @@ wait_for_stack() {
 }
 
 # ============================================================
-# Phase 0 — Assumption: v2.x stack is already deployed
+# Prerequisite — Assumption: v2.x stack is already deployed
 # ============================================================
 # This script assumes a v2.x (v2.12–v2.15) AWSO stack is already
 # deployed and in CREATE_COMPLETE or UPDATE_COMPLETE state.
@@ -332,11 +335,47 @@ wait_for_stack() {
 #   - S3 bucket(s) for log storage
 #   - Valid Sumo API credentials (access ID/key) with admin access
 
+# The params file has the shape of the state file of MigrateAWSOStackToV3ZeroLoss.sh, so the two read alike:
+#   {"completed":[...], "params":[<CloudFormation parameters>], "snapshot":{}, "temp_trail":"", "fer_renamed":N, "old_stack":"...", "aws_version":"..."}
+# Only "params", "old_stack" and "aws_version" are used here, the other keys are written empty. A file from an earlier version of this
+# script is a bare list of parameters, and is still read.
+params_of() {   # params_of <file>: the CloudFormation parameters as a JSON list
+    jq -c 'if type == "array" then . else (.params // []) end' "$1"
+}
+write_params_file() {   # write_params_file <file> <params json>
+    jq -n --argjson p "$2" --arg old "${STACK_NAME:-}" --arg v "${AWSO_VERSION:-}" \
+        '{completed: [], params: $p, snapshot: {}, temp_trail: "", fer_renamed: 0, old_stack: $old, aws_version: $v}' > "$1"
+}
+
+# Saved params files (newest first). The file name has no stack name, so a file belongs to this run only when its parameters
+# carry the account alias of the v2 stack being migrated. Files named migration_params_<new stack>_* from an earlier version of this
+# script are found too.
+find_saved_params_files() {
+    local f alias
+    alias=$( echo "${STACK_JSON:-}" | jq -r '[.Stacks[0].Parameters[]? | select(.ParameterKey=="Section2aAccountAlias") | .ParameterValue][0] // ""' 2>/dev/null )
+    # one ls -t over both patterns, so the newest file of either name comes first
+    for f in $( ls -t ./awso_stack_migration_*.json ./migration_params_${NEW_STACK_NAME}_*.json 2>/dev/null | cat ); do
+        [[ -f "$f" ]] || continue
+        # a file is either the state object of this version or the bare parameter list of an earlier one
+        jq -e 'type == "array" or (type == "object" and has("params"))' "$f" >/dev/null 2>&1 || continue
+        # The state object names the v2 stack it was made for: match on that. A bare list has no name, so it is matched on the
+        # account alias (every file is a candidate when the v2 stack is already gone and there is no alias to compare with).
+        if jq -e --arg s "${STACK_NAME:-}" 'type == "object" and (.old_stack // "") != "" and .old_stack != $s' "$f" >/dev/null 2>&1; then
+            continue   # made for another stack
+        fi
+        if jq -e 'type == "object" and (.old_stack // "") != ""' "$f" >/dev/null 2>&1 || [[ -z "$alias" ]]; then
+            echo "$f"
+        elif params_of "$f" | jq -e --arg a "$alias" 'any(.[]; .ParameterKey=="Section2aAccountAlias" and .ParameterValue==$a)' >/dev/null 2>&1; then
+            echo "$f"
+        fi
+    done
+}
+
 # ============================================================
-# Phase 1 — Validate
+# Phase 0 — Validate
 # ============================================================
 phase_validate() {
-    log_phase "Phase 1: Validate Prerequisites"
+    log_phase "Phase 0: Validate Prerequisites"
 
     # Check dependencies
     for cmd in jq curl; do
@@ -348,7 +387,7 @@ phase_validate() {
     # Validate deployment value
     case "$DEPLOYMENT" in
         us1|us2|eu|de|au|jp|ca|kr|fed|ch|esc) ;;
-        stag) log_error "'stag' is not supported by v3.0.0 (removed; use 'esc' or another deployment)."; exit 1 ;;
+        stag) log_error "'stag' is not supported by ${TARGET_VERSION} (removed; use 'esc' or another deployment)."; exit 1 ;;
         *)    log_error "Unknown deployment: ${DEPLOYMENT}"; exit 1 ;;
     esac
     SUMO_API_URL=$( get_sumo_api_url "$DEPLOYMENT" )
@@ -380,11 +419,11 @@ phase_validate() {
     # Fetch and validate the stack
     local out
     out=$( aws_cmd cloudformation describe-stacks --stack-name "${STACK_NAME}" --region "${REGION}" --output json 2>&1 ) || {
-        # Stack not found — could be DELETE_COMPLETE after a Phase 6 timeout.
-        # If a params file from a previous Phase 3 run exists, auto-resume from Phase 7.
+        # Stack not found — could be DELETE_COMPLETE after a Phase 5 timeout.
+        # If a state file from a previous Phase 2 run exists, auto-resume from Phase 6.
         local -a param_files=()
         while IFS= read -r f; do param_files+=("$f"); done \
-            < <( ls -t ./migration_params_${NEW_STACK_NAME}_*.json 2>/dev/null )
+            < <( find_saved_params_files )
         if [[ ${#param_files[@]} -eq 0 ]]; then
             log_error "Stack '${STACK_NAME}' not found in region '${REGION}'."; exit 1
         fi
@@ -393,15 +432,15 @@ phase_validate() {
         local found_params
         if [[ ${#param_files[@]} -eq 1 ]]; then
             found_params="${param_files[0]}"
-            log_warn "Found saved params file: ${found_params}"
+            log_warn "Found saved state file: ${found_params}"
         else
-            log_warn "Multiple saved params files found for stack '${NEW_STACK_NAME}':"
+            log_warn "Multiple saved state files found for stack '${NEW_STACK_NAME}':"
             local i
             for i in "${!param_files[@]}"; do
                 log_warn "  [$((i+1))] ${param_files[$i]}"
             done
             local choice
-            read -r -p "Which params file to use? (1-${#param_files[@]}): " choice
+            read -r -p "Which state file to use? (1-${#param_files[@]}): " choice
             if ! [[ "$choice" =~ ^[0-9]+$ ]] || \
                [[ "$choice" -lt 1 ]] || \
                [[ "$choice" -gt ${#param_files[@]} ]]; then
@@ -411,9 +450,9 @@ phase_validate() {
             log_info "Using: ${found_params}"
         fi
 
-        log_warn "Auto-resuming from Phase 7 (FER cleanup + deploy)..."
+        log_warn "Auto-resuming from Phase 6 (FER cleanup + deploy)..."
         RESUME=true
-        RESUME_PARAMS_FILE="$found_params"
+        STATE_FILE="$found_params"
         PERSIST_PARAM_FILE="$found_params"
         return 0
     }
@@ -426,7 +465,7 @@ phase_validate() {
             log_info "Stack status: ${stack_status}" ;;
         DELETE_IN_PROGRESS)
             log_warn "Stack '${STACK_NAME}' is already deleting (DELETE_IN_PROGRESS)."
-            log_warn "The script exited mid-Phase 6 (timeout or Ctrl+C). Waiting for deletion..."
+            log_warn "The script exited mid-Phase 5 (timeout or Ctrl+C). Waiting for deletion..."
             local delete_status
             delete_status=$( wait_for_stack "$STACK_NAME" "$DELETE_TIMEOUT" ) || true
             if [[ "$delete_status" != "DELETE_COMPLETE" ]]; then
@@ -434,31 +473,31 @@ phase_validate() {
                 log_error "Resolve the issue manually, then use --resume to continue."
                 exit 1
             fi
-            log_info "Stack deletion completed — auto-continuing to Phase 7 (FER cleanup + deploy)."
+            log_info "Stack deletion completed — auto-continuing to Phase 6 (FER cleanup + deploy)."
 
-            # Find the params file saved by a previous Phase 3 run for this stack
+            # Find the state file saved by a previous Phase 2 run for this stack
             local -a di_param_files=()
             while IFS= read -r f; do di_param_files+=("$f"); done \
-                < <( ls -t ./migration_params_${NEW_STACK_NAME}_*.json 2>/dev/null )
+                < <( find_saved_params_files )
             if [[ ${#di_param_files[@]} -eq 0 ]]; then
-                log_error "Could not find a saved params file for stack '${NEW_STACK_NAME}'."
+                log_error "Could not find a saved state file for stack '${NEW_STACK_NAME}'."
                 log_error "Re-run the full migration from the start (stack is already deleted,"
-                log_error "so you will need to re-deploy v3.0.0 manually or use --resume with"
-                log_error "a params file if you have one from a previous run)."
+                log_error "so you will need to re-deploy ${TARGET_VERSION} manually or use --resume with"
+                log_error "a state file if you have one from a previous run)."
                 exit 1
             fi
             local found_params
             if [[ ${#di_param_files[@]} -eq 1 ]]; then
                 found_params="${di_param_files[0]}"
-                log_info "Using saved params file: ${found_params}"
+                log_info "Using saved state file: ${found_params}"
             else
-                log_warn "Multiple saved params files found for stack '${NEW_STACK_NAME}':"
+                log_warn "Multiple saved state files found for stack '${NEW_STACK_NAME}':"
                 local i
                 for i in "${!di_param_files[@]}"; do
                     log_warn "  [$((i+1))] ${di_param_files[$i]}"
                 done
                 local choice
-                read -r -p "Which params file to use? (1-${#di_param_files[@]}): " choice
+                read -r -p "Which state file to use? (1-${#di_param_files[@]}): " choice
                 if ! [[ "$choice" =~ ^[0-9]+$ ]] || \
                    [[ "$choice" -lt 1 ]] || \
                    [[ "$choice" -gt ${#di_param_files[@]} ]]; then
@@ -468,28 +507,28 @@ phase_validate() {
                 log_info "Using: ${found_params}"
             fi
             RESUME=true
-            RESUME_PARAMS_FILE="$found_params"
+            STATE_FILE="$found_params"
             PERSIST_PARAM_FILE="$found_params"
-            # Fall through — main() will detect RESUME=true and run phases 7-12
+            # Fall through — main() will detect RESUME=true and run phases 6-11
             return 0 ;;
         DELETE_FAILED)
             log_warn "Stack '${STACK_NAME}' is in DELETE_FAILED state — retrying delete with retain resources..."
             STACK_JSON="$out"
             phase_delete_retain_only
-            log_info "Stack deleted — auto-continuing to Phase 7 (FER cleanup + deploy)."
+            log_info "Stack deleted — auto-continuing to Phase 6 (FER cleanup + deploy)."
 
             local -a df_param_files=()
             while IFS= read -r f; do df_param_files+=("$f"); done \
-                < <( ls -t ./migration_params_${NEW_STACK_NAME}_*.json 2>/dev/null )
+                < <( find_saved_params_files )
             if [[ ${#df_param_files[@]} -eq 0 ]]; then
-                log_error "Could not find a saved params file for stack '${NEW_STACK_NAME}'."
-                log_error "Re-run the full migration from the start or use --resume with a params file."
+                log_error "Could not find a saved state file for stack '${NEW_STACK_NAME}'."
+                log_error "Re-run the full migration from the start or use --resume with a state file."
                 exit 1
             fi
             local df_found_params="${df_param_files[0]}"
-            log_info "Using saved params file: ${df_found_params}"
+            log_info "Using saved state file: ${df_found_params}"
             RESUME=true
-            RESUME_PARAMS_FILE="$df_found_params"
+            STATE_FILE="$df_found_params"
             PERSIST_PARAM_FILE="$df_found_params"
             return 0 ;;
         *)
@@ -538,10 +577,10 @@ phase_validate() {
 }
 
 # ============================================================
-# Phase 2 — Capture Sumo Source Details
+# Phase 1 — Capture Sumo Source Details
 # ============================================================
 phase_capture() {
-    log_phase "Phase 2: Capture Sumo Source Details"
+    log_phase "Phase 1: Capture Sumo Source Details"
 
     # Find the AWSO collector
     if ! find_awso_collector; then
@@ -687,7 +726,7 @@ phase_capture() {
 }
 
 # ============================================================
-# Phase 3 — Map Parameters
+# Phase 2 — Map Parameters
 # ============================================================
 
 _is_supported_awso_version() {
@@ -702,7 +741,7 @@ _assert_supported_awso_version() {
     local ver="$1"
     if ! _is_supported_awso_version "$ver"; then
         log_error "AWSO version v${ver} is not supported for migration."
-        log_error "Supported versions: ${SUPPORTED_AWSO_VERSIONS[*]} → 3.0.0"
+        log_error "Supported versions: ${SUPPORTED_AWSO_VERSIONS[*]} → ${TARGET_VERSION}"
         log_error "Use -v to specify a supported version, or contact Sumo Logic support."
         exit 1
     fi
@@ -718,7 +757,7 @@ map_params_v215() {
         --arg access_id         "$ACCESS_ID" \
         --arg access_key        "$ACCESS_KEY" \
         '
-        # Step 1: Remove Section10 params (not in v3.0.0)
+        # Step 1: Remove Section10 params (not in v3)
         [ .[] | select(
             .ParameterKey != "Section10aAppInstallLocation" and
             .ParameterKey != "Section10bShare"
@@ -739,7 +778,7 @@ map_params_v215() {
 
         # Step 3: Override values
         # For bucket params: only populate if the corresponding create flag is "Yes" —
-        # if the source was not installed in v2.x, keep the bucket empty so v3.0.0 also skips it.
+        # if the source was not installed in v2.x, keep the bucket empty so v3 also skips it.
         (map(select(.ParameterKey == "Section5bALBCreateLogSource")          | .ParameterValue) | first // "No") as $alb_enabled |
         (map(select(.ParameterKey == "Section6aCreateCloudTrailLogSource")   | .ParameterValue) | first // "No") as $ct_enabled  |
         (map(select(.ParameterKey == "Section8bELBCreateLogSource")          | .ParameterValue) | first // "No") as $elb_enabled |
@@ -769,7 +808,7 @@ map_params_v213() { map_params_v215 "$1"; }
 map_params_v212() { map_params_v215 "$1"; }
 
 phase_map_parameters() {
-    log_phase "Phase 3: Map Parameters v${AWSO_VERSION} → v3.0.0"
+    log_phase "Phase 2: Map Parameters v${AWSO_VERSION} → ${TARGET_VERSION}"
 
     local v2_params
     v2_params=$( echo "$STACK_JSON" | jq '.Stacks[0].Parameters' )
@@ -803,17 +842,17 @@ phase_map_parameters() {
     echo "$v300_params" > "$TEMP_PARAM_FILE"
 
     # Also save to a persistent file so --resume works if we exit early
-    PERSIST_PARAM_FILE="./migration_params_${NEW_STACK_NAME}_$( date +%Y%m%d_%H%M%S ).json"
-    echo "$v300_params" > "$PERSIST_PARAM_FILE"
+    PERSIST_PARAM_FILE="./awso_stack_migration_${RUN_TS:-$( date +%Y%m%d_%H%M%S )}.json"
+    write_params_file "$PERSIST_PARAM_FILE" "$v300_params"
     chmod 600 "$PERSIST_PARAM_FILE"
-    log_info "Params saved to: ${PERSIST_PARAM_FILE}"
+    log_info "State saved to: ${PERSIST_PARAM_FILE}"
 }
 
 # ============================================================
-# Phase 4 — Confirm Migration Details
+# Phase 3 — Confirm Migration Details
 # ============================================================
 phase_confirm() {
-    log_phase "Phase 4: Confirm Migration Details"
+    log_phase "Phase 3: Confirm Migration Details"
 
     echo ""
     log_info "═══════════════════════════════════════════════════════════════"
@@ -850,7 +889,7 @@ phase_confirm() {
     log_info "    CloudTrail bucket: ${CAPTURED_BUCKET_CLOUDTRAIL:-<not found>}"
     log_info "    ELB bucket:        ${CAPTURED_BUCKET_ELB:-<not found>}"
     log_warn "  ⚠  Bucket names are read from Sumo source configs and cross-checked"
-    log_warn "     against the CF stack parameters (Phase 2). Any mismatch was flagged"
+    log_warn "     against the CF stack parameters (Phase 1). Any mismatch was flagged"
     log_warn "     above. If all clear, confirm the buckets exist in AWS:"
     [[ -n "$CAPTURED_BUCKET_CLOUDTRAIL" ]] && \
         log_warn "     aws s3 ls s3://${CAPTURED_BUCKET_CLOUDTRAIL} --region ${REGION}"
@@ -859,18 +898,18 @@ phase_confirm() {
     [[ -n "$CAPTURED_BUCKET_ELB" ]] && \
         log_warn "     aws s3 ls s3://${CAPTURED_BUCKET_ELB} --region ${REGION}"
 
-    # --- v3.0.0 deployment params ---
+    # --- v3 deployment params ---
     echo ""
-    log_info "  v3.0.0 Deployment Parameters:"
+    log_info "  ${TARGET_VERSION} Deployment Parameters:"
     log_info "    New stack name:    ${NEW_STACK_NAME}"
-    log_info "    Template:          ${V300_TEMPLATE_URL}"
+    log_info "    Template:          ${V3_TEMPLATE_URL}"
     log_info "    Deployment:        ${DEPLOYMENT}"
     log_info "    Install apps:      ${INSTALL_APPS}"
     log_info "    Source mode:       Create New (reuses existing sources by name)"
     log_info "    ALB bucket:        ${CAPTURED_BUCKET_ALB:-<auto>}  ← confirm this bucket exists in AWS"
     log_info "    CloudTrail bucket: ${CAPTURED_BUCKET_CLOUDTRAIL:-<auto>}  ← confirm this bucket exists in AWS"
     log_info "    ELB bucket:        ${CAPTURED_BUCKET_ELB:-<auto>}  ← confirm this bucket exists in AWS"
-    log_info "    Params file:       ${PERSIST_PARAM_FILE}"
+    log_info "    State file:        ${PERSIST_PARAM_FILE}"
 
     # --- Destructive actions ---
     echo ""
@@ -915,10 +954,10 @@ phase_confirm() {
 }
 
 # ============================================================
-# Phase 5 — Ensure RemoveOnDeleteStack is false
+# Phase 4 — Ensure RemoveOnDeleteStack is false
 # ============================================================
 phase_ensure_remove_on_delete() {
-    log_phase "Phase 5: Ensure RemoveOnDeleteStack=false"
+    log_phase "Phase 4: Ensure RemoveOnDeleteStack=false"
 
     local remove_on_delete
     remove_on_delete=$( echo "$STACK_JSON" | jq -r '
@@ -1131,10 +1170,10 @@ EOF
 }
 
 # ============================================================
-# Phase 6 — Delete v2.x Stack
+# Phase 5 — Delete v2.x Stack
 # ============================================================
 phase_delete() {
-    log_phase "Phase 6: Delete v${AWSO_VERSION} Stack"
+    log_phase "Phase 5: Delete v${AWSO_VERSION} Stack"
 
     log_info "Initiating stack deletion..."
     aws_cmd cloudformation delete-stack \
@@ -1156,7 +1195,7 @@ phase_delete() {
     if [[ "$final_status" == "TIMEOUT" ]]; then
         log_warn "Stack deletion timed out — it is still in progress in AWS."
         log_warn "Once deletion completes, re-run the same command and the script will"
-        log_warn "automatically detect the completed deletion and continue from Phase 7."
+        log_warn "automatically detect the completed deletion and continue from Phase 6."
     else
         log_error "Stack deletion ended with unexpected status: ${final_status}"
     fi
@@ -1164,7 +1203,7 @@ phase_delete() {
 }
 
 # ============================================================
-# Phase 7 — FER Cleanup
+# Phase 6 — FER Cleanup
 # ============================================================
 
 # Fetch all FERs with pagination, return JSON array
@@ -1186,10 +1225,10 @@ fetch_all_fers() {
 }
 
 phase_fer_cleanup() {
-    log_phase "Phase 7: FER Cleanup"
+    log_phase "Phase 6: FER Cleanup"
 
     if [[ "$INSTALL_APPS" != "Yes" ]]; then
-        log_info "Apps not enabled (--install-apps ${INSTALL_APPS}) — v3.0.0 will not create FERs; skipping FER cleanup."
+        log_info "Apps not enabled (--install-apps ${INSTALL_APPS}) — ${TARGET_VERSION} will not create FERs; skipping FER cleanup."
         return 0
     fi
 
@@ -1240,10 +1279,10 @@ phase_fer_cleanup() {
     fi
 
     # Decision: can we rename+keep without exceeding quota?
-    # After rename, v3.0.0 needs to create AWSO_FER_COUNT new FERs.
+    # After rename, v3 needs to create AWSO_FER_COUNT new FERs.
     # Current state: old FERs still count toward quota (remaining reflects available slots).
-    # After rename: old FERs still exist (same count), v3.0.0 needs AWSO_FER_COUNT more slots.
-    # So we need: remaining >= AWSO_FER_COUNT (slots for v3.0.0's new FERs)
+    # After rename: old FERs still exist (same count), v3 needs AWSO_FER_COUNT more slots.
+    # So we need: remaining >= AWSO_FER_COUNT (slots for v3's new FERs)
     if [[ "$remaining" -ge "$AWSO_FER_COUNT" ]]; then
         log_info "Quota allows rename — auto-renaming ${matched_count} AWSO FER(s) to v215_backup_* and disabling..."
 
@@ -1290,9 +1329,9 @@ phase_fer_cleanup() {
     else
         # Not enough quota — prompt for manual cleanup
         log_warn "FER quota too low to rename and keep old FERs."
-        log_warn "Remaining slots: ${remaining}. v3.0.0 needs: ${AWSO_FER_COUNT}."
+        log_warn "Remaining slots: ${remaining}. ${TARGET_VERSION} needs: ${AWSO_FER_COUNT}."
         log_warn ""
-        log_warn "The following AWSO FERs must be manually deleted or renamed before deploying v3.0.0:"
+        log_warn "The following AWSO FERs must be manually deleted or renamed before deploying ${TARGET_VERSION}:"
         echo ""
         echo "$matched_fers" | jq -r '.[] | "  \(.id)  \(.name)"' | tee -a "$LOG_FILE"
         echo ""
@@ -1303,20 +1342,20 @@ phase_fer_cleanup() {
         echo -e "${GREEN}  $0 --resume \\
       -d ${DEPLOYMENT} -i ${ACCESS_ID} -k '***' -o ${ORG_ID} \\
       -n ${NEW_STACK_NAME} -r ${REGION} -p ${AWS_PROFILE} \\
-      --params-file ${PERSIST_PARAM_FILE}${NC}"
+      --state-file ${PERSIST_PARAM_FILE}${NC}"
         echo ""
         exit 2
     fi
 }
 
 # ============================================================
-# Phase 8 — Metric Rules Cleanup
+# Phase 7 — Metric Rules Cleanup
 # ============================================================
 phase_metric_rules_cleanup() {
-    log_phase "Phase 8: Metric Rules Cleanup"
+    log_phase "Phase 7: Metric Rules Cleanup"
 
     if [[ "$INSTALL_APPS" != "Yes" ]]; then
-        log_info "Apps not enabled (--install-apps ${INSTALL_APPS}) — v3.0.0 will not create Metric Rules; skipping Metric Rules cleanup."
+        log_info "Apps not enabled (--install-apps ${INSTALL_APPS}) — ${TARGET_VERSION} will not create Metric Rules; skipping Metric Rules cleanup."
         return 0
     fi
 
@@ -1340,39 +1379,39 @@ phase_metric_rules_cleanup() {
 }
 
 # ============================================================
-# Phase 9 — Deploy v3.0.0
+# Phase 8 — Deploy v3
 # ============================================================
 phase_deploy() {
-    log_phase "Phase 9: Deploy v3.0.0 Stack"
+    log_phase "Phase 8: Deploy ${TARGET_VERSION} Stack"
 
     # In resume mode, load params from the provided file
     if [[ "$RESUME" == true ]]; then
-        if [[ -z "$RESUME_PARAMS_FILE" || ! -f "$RESUME_PARAMS_FILE" ]]; then
-            log_error "--resume requires --params-file pointing to a valid params JSON file."
+        if [[ -z "$STATE_FILE" || ! -f "$STATE_FILE" ]]; then
+            log_error "--resume requires --state-file pointing to a valid state file."
             exit 1
         fi
         TEMP_PARAM_FILE=$( mktemp /tmp/awso_migration_params_XXXXXX )
-        cp "$RESUME_PARAMS_FILE" "$TEMP_PARAM_FILE"
-        log_info "Loaded params from: ${RESUME_PARAMS_FILE}"
+        params_of "$STATE_FILE" > "$TEMP_PARAM_FILE"
+        log_info "Loaded params from: ${STATE_FILE}"
     fi
 
     # Show full parameter list and confirm before deploying
     echo ""
-    log_info "  v3.0.0 parameters to be deployed:"
-    jq -r '.[] | "    \(.ParameterKey) = \(if .ParameterKey | test("AccessKey|AccessID") then "***" elif .ParameterValue == "" then "<empty — v3.0.0 will create new>" else .ParameterValue end)"' \
+    log_info "  ${TARGET_VERSION} parameters to be deployed:"
+    jq -r --arg ver "${TARGET_VERSION}" '.[] | "    \(.ParameterKey) = \(if .ParameterKey | test("AccessKey|AccessID") then "***" elif .ParameterValue == "" then "<empty — \($ver) will create new>" else .ParameterValue end)"' \
         "$TEMP_PARAM_FILE" | tee -a "$LOG_FILE"
     echo ""
-    read -r -p "Deploy v3.0.0 stack '${NEW_STACK_NAME}'? Type 'yes' to continue: " confirm
+    read -r -p "Deploy ${TARGET_VERSION} stack '${NEW_STACK_NAME}'? Type 'yes' to continue: " confirm
     if [[ "$confirm" != "yes" ]]; then
         log_info "Deployment aborted by user."; exit 0
     fi
 
     log_info "Creating stack '${NEW_STACK_NAME}' in region '${REGION}'..."
-    log_info "Template: ${V300_TEMPLATE_URL}"
+    log_info "Template: ${V3_TEMPLATE_URL}"
 
     aws_cmd cloudformation create-stack \
         --stack-name "${NEW_STACK_NAME}" \
-        --template-url "${V300_TEMPLATE_URL}" \
+        --template-url "${V3_TEMPLATE_URL}" \
         --parameters "file://${TEMP_PARAM_FILE}" \
         --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
         --region "${REGION}" >/dev/null
@@ -1394,16 +1433,16 @@ phase_deploy() {
             | select(.ResourceStatus == "CREATE_FAILED")
             | "  \(.LogicalResourceId): \(.ResourceStatusReason // "")"' \
         | tee -a "$LOG_FILE"
-    log_error "Use --resume with the saved params file to retry after resolving the issue:"
-    log_error "  --params-file ${PERSIST_PARAM_FILE:-$RESUME_PARAMS_FILE}"
+    log_error "Use --resume with the saved state file to retry after resolving the issue:"
+    log_error "  --state-file ${PERSIST_PARAM_FILE:-$STATE_FILE}"
     exit 1
 }
 
 # ============================================================
-# Phase 10 — Verify
+# Phase 9 — Verify
 # ============================================================
 phase_verify() {
-    log_phase "Phase 10: Verify Deployment"
+    log_phase "Phase 9: Verify Deployment"
 
     # Check nested stack resources for partial failures
     local not_complete
@@ -1441,7 +1480,7 @@ phase_verify() {
     fi
 
     # Bucket policy check — verify each configured bucket grants the required AWS service
-    # principals write access. Migration reuses existing buckets so v3.0.0 never creates a
+    # principals write access. Migration reuses existing buckets so v3 never creates a
     # new bucket policy; a missing or incomplete policy will silently stop log delivery.
     log_info "Checking S3 bucket policies..."
     _check_bucket_policy() {
@@ -1480,7 +1519,7 @@ phase_verify() {
     _check_bucket_policy "ELB bucket"        "$CAPTURED_BUCKET_ELB"
 
     # S3 notification check — each source bucket must have an SNS TopicConfiguration for
-    # s3:ObjectCreated events so new log files trigger Sumo ingestion. v3.0.0 only wires this
+    # s3:ObjectCreated events so new log files trigger Sumo ingestion. v3 only wires this
     # when it creates the bucket; existing buckets may have no notification or a stale topic
     # ARN pointing at the deleted v2.x SNS topic.
     log_info "Checking S3 bucket notification configurations..."
@@ -1505,7 +1544,7 @@ phase_verify() {
         if [[ -z "$topic_arns" ]]; then
             log_warn "  ${label} (${bucket}): no s3:ObjectCreated SNS notification found."
             log_warn "    New log files will not trigger Sumo ingestion — configure an SNS"
-            log_warn "    notification on this bucket pointing at the v3.0.0 Sumo SNS topic."
+            log_warn "    notification on this bucket pointing at the ${TARGET_VERSION} Sumo SNS topic."
             return
         fi
 
@@ -1518,7 +1557,7 @@ phase_verify() {
             if echo "$sns_check" | grep -q "NotFound\|does not exist\|InvalidParameter\|AuthorizationError"; then
                 log_warn "  ${label} (${bucket}): SNS topic '${topic_arn}' does not exist."
                 log_warn "    This is likely the deleted v2.x topic — update the bucket notification"
-                log_warn "    to point at the new v3.0.0 SNS topic."
+                log_warn "    to point at the new ${TARGET_VERSION} SNS topic."
             else
                 log_info "  ${label} (${bucket}): SNS notification OK → ${topic_arn} ✓"
             fi
@@ -1530,7 +1569,7 @@ phase_verify() {
     _check_bucket_notification "ELB bucket"        "$CAPTURED_BUCKET_ELB"
 
     # CloudTrail check — the v2.x trail (Aws-Observability-*) was deleted with the old stack.
-    # v3.0.0 only creates a new trail when it also creates a new bucket (not the migration case).
+    # v3 only creates a new trail when it also creates a new bucket (not the migration case).
     # Verify that at least one active trail is writing to the CloudTrail bucket; if none exists
     # the Sumo CloudTrail source will receive no new data.
     if [[ -n "$CAPTURED_BUCKET_CLOUDTRAIL" ]]; then
@@ -1555,7 +1594,7 @@ phase_verify() {
         if [[ "$match_count" -eq 0 ]]; then
             log_warn "  No CloudTrail trail found writing to bucket '${CAPTURED_BUCKET_CLOUDTRAIL}'."
             log_warn "  The v2.x Aws-Observability-* trail was deleted with the old stack."
-            log_warn "  Create a new trail pointing at this bucket, or v3.0.0 CloudTrail source"
+            log_warn "  Create a new trail pointing at this bucket, or ${TARGET_VERSION} CloudTrail source"
             log_warn "  will receive no data."
             log_warn "    aws cloudtrail create-trail --name <name> --s3-bucket-name ${CAPTURED_BUCKET_CLOUDTRAIL} --region ${REGION}"
         else
@@ -1579,10 +1618,10 @@ phase_verify() {
 }
 
 # ============================================================
-# Phase 11 — Patch Source Role ARNs
+# Phase 10 — Patch Source Role ARNs
 # ============================================================
 phase_patch_role_arns() {
-    log_phase "Phase 11: Patch Source Role ARNs"
+    log_phase "Phase 10: Patch Source Role ARNs"
 
     # Find CreateCommonResources nested stack
     local nested_stack_id
@@ -1726,13 +1765,13 @@ phase_patch_role_arns() {
 }
 
 # ============================================================
-# Phase 12 — Report
+# Phase 11 — Report
 # ============================================================
 phase_report() {
-    log_phase "Phase 12: Migration Summary"
+    log_phase "Phase 11: Migration Summary"
     echo "" | tee >( _log_to_file )
     echo -e "${GREEN}  AWSO version     : v${AWSO_VERSION:-unknown}${NC}"            | tee >( _log_to_file )
-    echo -e "${GREEN}  Target version   : v3.0.0${NC}"                                 | tee >( _log_to_file )
+    echo -e "${GREEN}  Target version   : ${TARGET_VERSION}${NC}"                                 | tee >( _log_to_file )
     echo -e "${GREEN}  Stack name       : ${NEW_STACK_NAME}${NC}"                      | tee >( _log_to_file )
     echo -e "${GREEN}  Region           : ${REGION}${NC}"                              | tee >( _log_to_file )
     echo -e "${GREEN}  Deployment       : ${DEPLOYMENT}${NC}"                          | tee >( _log_to_file )
@@ -1763,7 +1802,7 @@ parse_args() {
             --install-apps) INSTALL_APPS="$2";       shift 2 ;;
             --dry-run)          DRY_RUN=true;             shift ;;
             --resume)           RESUME=true;              shift ;;
-            --params-file)      RESUME_PARAMS_FILE="$2";  shift 2 ;;
+            --state-file)      STATE_FILE="$2";  shift 2 ;;
             --patch-roles-only) PATCH_ROLES_ONLY=true; RESUME=true; shift ;;
             -h|--help)     help_text; exit 0 ;;
             *) echo "Unknown option: $1"; help_text; exit 1 ;;
@@ -1782,7 +1821,7 @@ parse_args() {
     elif [[ "$RESUME" == false ]]; then
         [[ -z "$STACK_NAME" ]] && missing="$missing -s STACK_NAME"
     else
-        [[ -z "$RESUME_PARAMS_FILE" ]] && missing="$missing --params-file PATH"
+        [[ -z "$STATE_FILE" ]] && missing="$missing --state-file PATH"
         [[ -z "$NEW_STACK_NAME" ]]     && missing="$missing -n NEW_STACK_NAME"
     fi
 
@@ -1820,8 +1859,11 @@ parse_args() {
 main() {
     parse_args "$@"
 
-    local log_target="${NEW_STACK_NAME:-${STACK_NAME}}"
-    LOG_FILE="./migration_${log_target}_$( date +%Y%m%d_%H%M%S ).log"
+    # One timestamp for the run, so the log and the params file pair up:
+    #   ./awso_stack_migration_<ts>.log    plain-text log of the run (colour codes stripped), keep it for support
+    #   ./awso_stack_migration_<ts>.json   mapped v3 parameters, written in Phase 2 (holds the Sumo key), used by --resume
+    RUN_TS=$( date +%Y%m%d_%H%M%S )
+    LOG_FILE="./awso_stack_migration_${RUN_TS}.log"
     echo "AWSO Migration Script v${SCRIPT_VERSION} — $( date )" > "$LOG_FILE"
     echo "Log: ${LOG_FILE}"
 
@@ -1830,24 +1872,24 @@ main() {
         phase_patch_role_arns
         phase_report
     elif [[ "$RESUME" == true ]]; then
-        PERSIST_PARAM_FILE="$RESUME_PARAMS_FILE"
+        PERSIST_PARAM_FILE="$STATE_FILE"
         phase_validate   # validates creds only in resume mode
 
-        # If old stack name provided, check whether Phase 6 still needs to run
+        # If old stack name provided, check whether Phase 5 still needs to run
         if [[ -n "$STACK_NAME" ]]; then
             local old_out
             old_out=$( aws_cmd cloudformation describe-stacks \
                 --stack-name "${STACK_NAME}" --region "${REGION}" --output json 2>&1 ) || true
             if echo "$old_out" | grep -q "does not exist"; then
-                log_info "Old stack '${STACK_NAME}' already deleted — skipping Phase 6."
+                log_info "Old stack '${STACK_NAME}' already deleted — skipping Phase 5."
             else
                 local old_status
                 old_status=$( echo "$old_out" | jq -r '.Stacks[0].StackStatus' 2>/dev/null || echo "UNKNOWN" )
                 case "$old_status" in
                     DELETE_COMPLETE)
-                        log_info "Old stack '${STACK_NAME}' already deleted — skipping Phase 6." ;;
+                        log_info "Old stack '${STACK_NAME}' already deleted — skipping Phase 5." ;;
                     DELETE_FAILED)
-                        log_warn "Old stack '${STACK_NAME}' is DELETE_FAILED — running Phase 6..."
+                        log_warn "Old stack '${STACK_NAME}' is DELETE_FAILED — running Phase 5..."
                         STACK_JSON="$old_out"
                         phase_delete_retain_only ;;
                     DELETE_IN_PROGRESS)
@@ -1859,11 +1901,11 @@ main() {
                             exit 1
                         fi ;;
                     UPDATE_COMPLETE|CREATE_COMPLETE|UPDATE_ROLLBACK_COMPLETE)
-                        log_warn "Old stack '${STACK_NAME}' still exists (${old_status}) — running Phase 6..."
+                        log_warn "Old stack '${STACK_NAME}' still exists (${old_status}) — running Phase 5..."
                         STACK_JSON="$old_out"
                         phase_delete ;;
                     *)
-                        log_warn "Old stack '${STACK_NAME}' has unexpected status '${old_status}' — skipping Phase 6." ;;
+                        log_warn "Old stack '${STACK_NAME}' has unexpected status '${old_status}' — skipping Phase 5." ;;
                 esac
             fi
 
@@ -1872,25 +1914,25 @@ main() {
         fi
 
         # Populate summary globals from the saved params file so report is accurate
-        if [[ -f "$RESUME_PARAMS_FILE" ]]; then
-            CAPTURED_BUCKET_ALB=$(       jq -r '.[] | select(.ParameterKey=="Section5dALBS3LogsBucketName")        | .ParameterValue' "$RESUME_PARAMS_FILE" )
-            CAPTURED_BUCKET_CLOUDTRAIL=$(jq -r '.[] | select(.ParameterKey=="Section6cCloudTrailLogsBucketName")   | .ParameterValue' "$RESUME_PARAMS_FILE" )
-            CAPTURED_BUCKET_ELB=$(       jq -r '.[] | select(.ParameterKey=="Section8dELBS3LogsBucketName")        | .ParameterValue' "$RESUME_PARAMS_FILE" )
-            [[ -z "$AWSO_VERSION" ]] && AWSO_VERSION="(from params file)"
+        if [[ -f "$STATE_FILE" ]]; then
+            CAPTURED_BUCKET_ALB=$(       params_of "$STATE_FILE" | jq -r '.[] | select(.ParameterKey=="Section5dALBS3LogsBucketName")        | .ParameterValue' )
+            CAPTURED_BUCKET_CLOUDTRAIL=$(params_of "$STATE_FILE" | jq -r '.[] | select(.ParameterKey=="Section6cCloudTrailLogsBucketName")   | .ParameterValue' )
+            CAPTURED_BUCKET_ELB=$(       params_of "$STATE_FILE" | jq -r '.[] | select(.ParameterKey=="Section8dELBS3LogsBucketName")        | .ParameterValue' )
+            [[ -z "$AWSO_VERSION" ]] && AWSO_VERSION="(from state file)"
         fi
 
         echo ""
-        log_warn "Resume will run phases 7-12 using:"
+        log_warn "Resume will run phases 6-11 using:"
         log_warn "  New stack name:    ${NEW_STACK_NAME}"
         log_warn "  Region:            ${REGION}"
-        log_warn "  Params file:       ${RESUME_PARAMS_FILE}"
+        log_warn "  State file:        ${STATE_FILE}"
         log_warn "  ALB bucket:        ${CAPTURED_BUCKET_ALB:-<empty>}"
         log_warn "  CloudTrail bucket: ${CAPTURED_BUCKET_CLOUDTRAIL:-<empty>}"
         log_warn "  ELB bucket:        ${CAPTURED_BUCKET_ELB:-<empty>}"
         echo ""
-        log_warn "Key v3.0.0 parameters from saved file:"
-        jq -r '.[] | select(.ParameterKey | test("^Section[1-9]")) | "  \(.ParameterKey) = \(if .ParameterKey | test("AccessKey|AccessID") then "***" else .ParameterValue end)"' \
-            "$RESUME_PARAMS_FILE" | tee -a "$LOG_FILE"
+        log_warn "Key ${TARGET_VERSION} parameters from saved file:"
+        params_of "$STATE_FILE" | jq -r '.[] | select(.ParameterKey | test("^Section[1-9]")) | "  \(.ParameterKey) = \(if .ParameterKey | test("AccessKey|AccessID") then "***" else .ParameterValue end)"' \
+            | tee -a "$LOG_FILE"
         echo ""
         read -r -p "Proceed with resume? (yes/no): " confirm
         if [[ "$confirm" != "yes" ]]; then
@@ -1910,11 +1952,11 @@ main() {
         #   2. Stack not found (DELETE_COMPLETE) — detected a saved params file
         # Both cases skip straight to cleanup + deploy.
         if [[ "$RESUME" == true ]]; then
-            log_info "Stack already deleted — auto-resuming from Phase 7."
-            CAPTURED_BUCKET_ALB=$(       jq -r '.[] | select(.ParameterKey=="Section5dALBS3LogsBucketName")        | .ParameterValue' "$RESUME_PARAMS_FILE" )
-            CAPTURED_BUCKET_CLOUDTRAIL=$(jq -r '.[] | select(.ParameterKey=="Section6cCloudTrailLogsBucketName")   | .ParameterValue' "$RESUME_PARAMS_FILE" )
-            CAPTURED_BUCKET_ELB=$(       jq -r '.[] | select(.ParameterKey=="Section8dELBS3LogsBucketName")        | .ParameterValue' "$RESUME_PARAMS_FILE" )
-            [[ -z "$AWSO_VERSION" ]] && AWSO_VERSION="(from params file)"
+            log_info "Stack already deleted — auto-resuming from Phase 6."
+            CAPTURED_BUCKET_ALB=$(       params_of "$STATE_FILE" | jq -r '.[] | select(.ParameterKey=="Section5dALBS3LogsBucketName")        | .ParameterValue' )
+            CAPTURED_BUCKET_CLOUDTRAIL=$(params_of "$STATE_FILE" | jq -r '.[] | select(.ParameterKey=="Section6cCloudTrailLogsBucketName")   | .ParameterValue' )
+            CAPTURED_BUCKET_ELB=$(       params_of "$STATE_FILE" | jq -r '.[] | select(.ParameterKey=="Section8dELBS3LogsBucketName")        | .ParameterValue' )
+            [[ -z "$AWSO_VERSION" ]] && AWSO_VERSION="(from state file)"
             phase_fer_cleanup
             phase_metric_rules_cleanup
             phase_deploy

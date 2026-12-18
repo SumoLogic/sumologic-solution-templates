@@ -2,31 +2,34 @@
 set -euo pipefail
 
 # ============================================================
-# AWSO StackSet Migration Script: v2.x → v3.0.0
+# AWSO StackSet Migration Script: v2.x → v3
 # ============================================================
 # Migrates AWS Observability deployed via StackSet (e.g. Control Tower)
 # across multiple accounts and regions.
 #
 # Phases:
-#   1  Validate            — credentials, StackSet exists, no running operation
-#   2  Enumerate           — list all stack instances (account/region/alias)
-#   3  Map Parameters      — v2.x StackSet base params → v3.0.0 format
-#   4  Confirm             — user approval gate (accounts, regions, params)
-#   5  Update ROD=false    — update-stack-instances with RemoveOnDeleteStack=false
-#   6  Delete Instances    — delete-stack-instances + wait
-#   7  Delete StackSet     — delete-stack-set (requires 0 instances)
-#   8  FER Cleanup         — rename+disable 17 AWSO FERs (org-level, once)
-#   9  Metric Rules        — delete 4 AWSO metric rules (org-level, once)
-#  10  Create StackSet     — create-stack-set with v3.0.0 template + base params
-#  11  Create Instances    — one create-stack-instances per account (alias override)
-#  12  Verify              — all instances CURRENT/SUCCEEDED
-#  13  Patch Role ARNs     — assume execution role per account, fix Sumo source roleARNs
-#  14  Report              — summary
+#   0  Validate            — credentials, StackSet exists, no running operation
+#   1  Enumerate           — list all stack instances (account/region/alias)
+#   2  Map Parameters      — v2.x StackSet base params → v3 format
+#   3  Confirm             — user approval gate (accounts, regions, params)
+#   4  Update ROD=false    — update-stack-instances with RemoveOnDeleteStack=false
+#   5  Delete Instances    — delete-stack-instances + wait
+#   6  FER Cleanup         — rename+disable 17 AWSO FERs (org-level, once)
+#   7  Metric Rules        — delete 4 AWSO metric rules (org-level, once)
+#   8  Create StackSet     — create-stack-set with v3 template + base params, or update the existing one
+#   9  Create Instances    — one create-stack-instances per account (alias override)
+#   R  Rolling Migrate     — select mode: delete then create one instance at a time (replaces 5 and 9)
+#  10  Verify              — all instances CURRENT/SUCCEEDED
+#  11  Patch Role ARNs     — assume execution role per account, fix Sumo source roleARNs (11b verifies the sources)
+#  12  Report              — summary
 #
 # Dependencies: bash, aws cli v2, jq, curl
 
 SCRIPT_VERSION="1.0.0"
-V300_TEMPLATE_URL="https://sumologic-appdev-aws-sam-apps.s3.us-east-1.amazonaws.com/aws-observability-versions/v3.0.0/templates/sumologic_observability.master.template.yaml"
+# The target template. Everything below that names the version reads it from this url, so a later release changes one line.
+V3_TEMPLATE_URL="https://sumologic-appdev-aws-sam-apps.s3.us-east-1.amazonaws.com/aws-observability-versions/v3.1.0/templates/sumologic_observability.master.template.yaml"
+TARGET_VERSION=$( echo "$V3_TEMPLATE_URL" | sed -nE 's#.*/aws-observability-versions/(v[0-9]+(\.[0-9]+)*)/.*#\1#p' )
+[[ -n "$TARGET_VERSION" ]] || { echo "Cannot read the version from V3_TEMPLATE_URL=${V3_TEMPLATE_URL}"; exit 1; }
 
 DELETE_INSTANCES_TIMEOUT=3600   # 60 min
 CREATE_INSTANCES_TIMEOUT=5400   # 90 min
@@ -98,9 +101,9 @@ ACCESS_ID=""
 ACCESS_KEY=""
 ORG_ID=""
 STACKSET_NAME="SUMO-LOGIC-AWS-OBSERVABILITY"
-NEW_STACKSET_NAME=""           # set via -n; defaults to ${STACKSET_NAME}-V300 in select mode
+NEW_STACKSET_NAME=""           # set via -n; defaults to sumologic-awso-<version without dots> (sumologic-awso-v310) in select mode
 MIGRATION_MODE="all"           # "all" or "select" — resolved by _select_instances()
-AWSO_VERSION=""              # auto-detected from StackSet description in Phase 1
+AWSO_VERSION=""              # auto-detected from StackSet description in Phase 0
 SUPPORTED_AWSO_VERSIONS=("2.12" "2.13" "2.14" "2.15")
 ADMIN_ROLE_ARN=""              # auto-detected from StackSet
 EXECUTION_ROLE_NAME=""         # auto-detected from StackSet
@@ -239,7 +242,7 @@ sumo_put_if_match() {
 # Captures collector ID (once per account) and S3 bucket names (per region).
 # ACCOUNT_BUCKET_MAP key is "account/region" so each region can have distinct buckets.
 #
-# Collector lookup (mirrors MigrateToV300.sh phase_capture):
+# Collector lookup (mirrors MigrateAWSOStackToV3.sh phase_capture):
 #   1. CF cross-check  — SumoLogicHostedCollector PhysicalResourceId from CreateCommonResources
 #   2. Sumo API search — exact name, then paginated startswith+endswith
 #   3. Mismatch prompt — interactive if CF and API disagree
@@ -270,7 +273,7 @@ _select_instances() {
 
     # In select mode, default NEW_STACKSET_NAME if not provided via -n
     if [[ "$MIGRATION_MODE" == "select" && -z "$NEW_STACKSET_NAME" ]]; then
-        NEW_STACKSET_NAME="sumologic-awso-v300"
+        NEW_STACKSET_NAME="sumologic-awso-${TARGET_VERSION//./}"   # a StackSet name cannot hold dots
         log_info "New StackSet name defaulted to: ${NEW_STACKSET_NAME}"
     fi
 
@@ -796,7 +799,7 @@ _load_state() {
 }
 
 # ============================================================
-# Parameter Mapping (v2.x StackSet base params → v3.0.0)
+# Parameter Mapping (v2.x StackSet base params → v3)
 # ============================================================
 map_params_v215() {
     local v2_params="$1"
@@ -806,7 +809,7 @@ map_params_v215() {
         --arg access_id             "$ACCESS_ID" \
         --arg access_key            "$ACCESS_KEY" \
         '
-        # Remove Section10 (not in v3.0.0)
+        # Remove Section10 (not in v3)
         [ .[] | select(
             .ParameterKey != "Section10aAppInstallLocation" and
             .ParameterKey != "Section10bShare"
@@ -864,17 +867,17 @@ _assert_supported_awso_version() {
     local ver="$1"
     if ! _is_supported_awso_version "$ver"; then
         log_error "AWSO version v${ver} is not supported for migration."
-        log_error "Supported versions: ${SUPPORTED_AWSO_VERSIONS[*]} → 3.0.0"
+        log_error "Supported versions: ${SUPPORTED_AWSO_VERSIONS[*]} → ${TARGET_VERSION}"
         log_error "Use -v to specify a supported version, or contact Sumo Logic support."
         exit 1
     fi
 }
 
 # ============================================================
-# Phase 1 — Validate
+# Phase 0 — Validate
 # ============================================================
 phase_validate() {
-    log_phase "Phase 1: Validate"
+    log_phase "Phase 0: Validate"
 
     # Sumo Logic credentials — /api/v1/account/status returns account info (no .id field);
     # treat any response with .accountActivated present as a successful auth check.
@@ -915,7 +918,7 @@ phase_validate() {
             log_info "Execution role name (auto-detected): ${EXECUTION_ROLE_NAME}"
         fi
 
-        # If user specified -v, validate it now; per-instance version detection runs in Phase 2.
+        # If user specified -v, validate it now; per-instance version detection runs in Phase 1.
         if [[ -n "$AWSO_VERSION" ]]; then
             log_info "AWSO version: v${AWSO_VERSION} (user-specified)"
             _assert_supported_awso_version "$AWSO_VERSION"
@@ -936,7 +939,7 @@ phase_validate() {
         log_info "No running StackSet operations."
     else
         log_info "Old StackSet already deleted — skipping StackSet existence checks."
-        # Ensure execution role still has a value (needed by phase 13)
+        # Ensure execution role still has a value (needed by phase 11)
         [[ -z "$EXECUTION_ROLE_NAME" ]] && EXECUTION_ROLE_NAME="AWSControlTowerExecution"
     fi
 
@@ -944,10 +947,10 @@ phase_validate() {
 }
 
 # ============================================================
-# Phase 2 — Enumerate Instances
+# Phase 1 — Enumerate Instances
 # ============================================================
 phase_enumerate() {
-    log_phase "Phase 2: Enumerate Stack Instances"
+    log_phase "Phase 1: Enumerate Stack Instances"
 
     if _phase_done "enumerate"; then
         log_skip "enumerate" "already completed in a previous run (state file) — not re-running"
@@ -1078,10 +1081,10 @@ phase_enumerate() {
 }
 
 # ============================================================
-# Phase 3 — Map Parameters
+# Phase 2 — Map Parameters
 # ============================================================
 phase_map_params() {
-    log_phase "Phase 3: Map Parameters v${AWSO_VERSION:-unknown} → v3.0.0"
+    log_phase "Phase 2: Map Parameters v${AWSO_VERSION:-unknown} → ${TARGET_VERSION}"
 
     if _phase_done "map_params"; then
         log_skip "map_params" "already completed in a previous run (state file) — not re-running"
@@ -1106,7 +1109,7 @@ phase_map_params() {
         *)       log_error "Unsupported AWSO version: ${AWSO_VERSION}"; exit 1 ;;
     esac
 
-    # Sync INSTALL_APPS from the mapped value so Phases 8/9 gates reflect
+    # Sync INSTALL_APPS from the mapped value so Phases 6/7 gates reflect
     # the effective setting (v2.x original unless --install-apps was explicit).
     INSTALL_APPS=$( echo "$V300_BASE_PARAMS" | jq -r \
         '(map(select(.ParameterKey == "Section3aInstallObservabilityApps")) | .[0].ParameterValue // "No")' )
@@ -1142,10 +1145,10 @@ _print_per_account_overrides() {
 }
 
 # ============================================================
-# Phase 4 — Confirm
+# Phase 3 — Confirm
 # ============================================================
 phase_confirm() {
-    log_phase "Phase 4: Confirm"
+    log_phase "Phase 3: Confirm"
 
     if _phase_done "confirm"; then
         log_skip "confirm" "already confirmed in a previous run — not asking again"
@@ -1185,7 +1188,7 @@ phase_confirm() {
         echo "  StackSet       : ${STACKSET_NAME}"
     fi
     echo "  AWSO version   : v${AWSO_VERSION:-unknown}"
-    echo "  Target version : v3.0.0"
+    echo "  Target version : ${TARGET_VERSION}"
     echo ""
     echo "  Instances to migrate:"
     echo "$INSTANCES_JSON" | jq -r '.[] | "    \(.account) / \(.region)  (alias: \(.alias))"'
@@ -1199,7 +1202,7 @@ phase_confirm() {
     if [[ -n "$NEW_STACKSET_NAME" ]]; then
         echo -e "${RED}WARNING: Instances will be DELETED from '${STACKSET_NAME}' and recreated in new StackSet '${NEW_STACKSET_NAME}'.${NC}"
     else
-        echo -e "${RED}WARNING: This will DELETE all stack instances, update the StackSet to v3.0.0, then recreate.${NC}"
+        echo -e "${RED}WARNING: This will DELETE all stack instances, update the StackSet to ${TARGET_VERSION}, then recreate.${NC}"
     fi
     echo ""
     read -r -p "Type 'yes' to proceed: " confirm
@@ -1212,10 +1215,10 @@ phase_confirm() {
 }
 
 # ============================================================
-# Phase 5 — Update RemoveOnDeleteStack=false
+# Phase 4 — Update RemoveOnDeleteStack=false
 # ============================================================
 phase_update_rod() {
-    log_phase "Phase 5: Set RemoveOnDeleteStack=false on instances"
+    log_phase "Phase 4: Set RemoveOnDeleteStack=false on instances"
 
     if _phase_done "update_rod"; then
         log_skip "update_rod" "already completed in a previous run (state file) — not re-running"
@@ -1269,7 +1272,7 @@ phase_update_rod() {
 }
 
 # ============================================================
-# Phase 6 helpers — cross-account delete-with-retain for stuck instances
+# Phase 5 helpers — cross-account delete-with-retain for stuck instances
 # ============================================================
 
 # Poll a stack in a member account until it reaches a terminal state.
@@ -1299,7 +1302,7 @@ _wait_for_stack_in_account() {
 
 # Delete a CloudFormation stack (and any DELETE_FAILED nested stacks) in a
 # member account, retaining only the resources that block deletion (e.g.
-# non-empty S3 buckets). Mirrors MigrateToV300.sh phase_delete_retain_only().
+# non-empty S3 buckets). Mirrors MigrateAWSOStackToV3.sh phase_delete_retain_only().
 _delete_stack_with_retain() {
     local stack_name="$1" region="$2" AKI="$3" SAK="$4" ST="$5"
 
@@ -1485,7 +1488,7 @@ _cleanup_failed_delete_instances() {
 
     # ── Step 2: Retry CANCELLED instances (stack is untouched) ────────────────
     # One call per account with only that account's regions to avoid duplicate
-    # region entries and cross-product issues (same fix as Phase 5).
+    # region entries and cross-product issues (same fix as Phase 4).
     if [[ -n "$cancelled_raw" ]]; then
         log_info "Retrying CANCELLED instances with --no-retain-stacks..."
 
@@ -1524,10 +1527,10 @@ _cleanup_failed_delete_instances() {
 }
 
 # ============================================================
-# Phase 6 — Delete Stack Instances
+# Phase 5 — Delete Stack Instances
 # ============================================================
 phase_delete_instances() {
-    log_phase "Phase 6: Delete Stack Instances"
+    log_phase "Phase 5: Delete Stack Instances"
 
     if _phase_done "delete_instances"; then
         log_skip "delete_instances" "already completed in a previous run (state file) — not re-running"
@@ -1566,10 +1569,10 @@ phase_delete_instances() {
 }
 
 # ============================================================
-# Phase 7 — Delete StackSet
+# (removed) Delete StackSet — see the note on phase_create_stackset
 
 # ============================================================
-# Phase 8 — FER Cleanup (org-level, once)
+# Phase 6 — FER Cleanup (org-level, once)
 # ============================================================
 _fetch_all_fers() {
     local all_fers="[]"
@@ -1589,7 +1592,7 @@ _fetch_all_fers() {
 }
 
 phase_fer_cleanup() {
-    log_phase "Phase 8: FER Cleanup"
+    log_phase "Phase 6: FER Cleanup"
 
     if _phase_done "fer_cleanup"; then
         log_skip "fer_cleanup" "already completed in a previous run (state file) — not re-running"
@@ -1597,7 +1600,7 @@ phase_fer_cleanup() {
     fi
 
     if [[ "$INSTALL_APPS" != "Yes" ]]; then
-        log_skip "fer_cleanup" "--install-apps ${INSTALL_APPS}: v3.0.0 will not create FERs, so no cleanup needed"
+        log_skip "fer_cleanup" "--install-apps ${INSTALL_APPS}: ${TARGET_VERSION} will not create FERs, so no cleanup needed"
         _mark_phase_done "fer_cleanup"
         return 0
     fi
@@ -1673,10 +1676,10 @@ phase_fer_cleanup() {
 }
 
 # ============================================================
-# Phase 9 — Metric Rules Cleanup (org-level, once)
+# Phase 7 — Metric Rules Cleanup (org-level, once)
 # ============================================================
 phase_metric_rules_cleanup() {
-    log_phase "Phase 9: Metric Rules Cleanup"
+    log_phase "Phase 7: Metric Rules Cleanup"
 
     if _phase_done "metric_rules"; then
         log_skip "metric_rules" "already completed in a previous run (state file) — not re-running"
@@ -1684,7 +1687,7 @@ phase_metric_rules_cleanup() {
     fi
 
     if [[ "$INSTALL_APPS" != "Yes" ]]; then
-        log_skip "metric_rules" "--install-apps ${INSTALL_APPS}: v3.0.0 will not create Metric Rules, so no cleanup needed"
+        log_skip "metric_rules" "--install-apps ${INSTALL_APPS}: ${TARGET_VERSION} will not create Metric Rules, so no cleanup needed"
         _mark_phase_done "metric_rules"
         return 0
     fi
@@ -1709,15 +1712,15 @@ phase_metric_rules_cleanup() {
 }
 
 # ============================================================
-# Phase 10 — Create or Update StackSet with v3.0.0 template
+# Phase 8 — Create or Update StackSet with v3 template
 # -n provided (NEW_STACKSET_NAME set): create-stack-set with new name
 # -n not provided (all mode):          update-stack-set on existing STACKSET_NAME in-place
 # ============================================================
 phase_create_stackset() {
     if [[ -n "$NEW_STACKSET_NAME" ]]; then
-        log_phase "Phase 10: Create New StackSet '${NEW_STACKSET_NAME}' with v3.0.0 Template"
+        log_phase "Phase 8: Create New StackSet '${NEW_STACKSET_NAME}' with ${TARGET_VERSION} Template"
     else
-        log_phase "Phase 10: Update StackSet '${STACKSET_NAME}' to v3.0.0 Template"
+        log_phase "Phase 8: Update StackSet '${STACKSET_NAME}' to ${TARGET_VERSION} Template"
     fi
 
     if _phase_done "create_stackset"; then
@@ -1736,11 +1739,11 @@ phase_create_stackset() {
                 --output json > /dev/null 2>&1; then
             log_info "StackSet '${NEW_STACKSET_NAME}' already exists — skipping creation, will add instances directly."
         else
-            # Create a brand-new StackSet with the v3.0.0 template.
+            # Create a brand-new StackSet with the v3 template.
             local create_args=(
                 cloudformation create-stack-set
                 --stack-set-name "$NEW_STACKSET_NAME"
-                --template-url   "$V300_TEMPLATE_URL"
+                --template-url   "$V3_TEMPLATE_URL"
                 --parameters     "$params_json"
                 --capabilities   CAPABILITY_IAM CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND
                 --permission-model SELF_MANAGED
@@ -1754,14 +1757,14 @@ phase_create_stackset() {
                 create_args+=( --execution-role-name "$EXECUTION_ROLE_NAME" )
             fi
             aws_cmd "${create_args[@]}" > /dev/null
-            log_info "StackSet '${NEW_STACKSET_NAME}' created with v3.0.0 template."
+            log_info "StackSet '${NEW_STACKSET_NAME}' created with ${TARGET_VERSION} template."
         fi
     else
-        # all mode + no -n: all instances were deleted in Phase 6; update is definition-only.
+        # all mode + no -n: all instances were deleted in Phase 5; update is definition-only.
         local update_args=(
             cloudformation update-stack-set
             --stack-set-name "$STACKSET_NAME"
-            --template-url   "$V300_TEMPLATE_URL"
+            --template-url   "$V3_TEMPLATE_URL"
             --parameters     "$params_json"
             --capabilities   CAPABILITY_IAM CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND
             --region "$HOME_REGION"
@@ -1784,14 +1787,14 @@ phase_create_stackset() {
             log_error "update-stack-set failed with status: ${result}"
             exit 1
         fi
-        log_info "StackSet '${STACKSET_NAME}' updated to v3.0.0 template."
+        log_info "StackSet '${STACKSET_NAME}' updated to ${TARGET_VERSION} template."
     fi
 
     _mark_phase_done "create_stackset"
 }
 
 # ============================================================
-# Phase 11 — Create Stack Instances (one per account)
+# Phase 9 — Create Stack Instances (one per account)
 # ============================================================
 # Create a single (account, region) instance in the target StackSet with its
 # alias and per-region bucket overrides. Returns 1 if the operation fails.
@@ -1850,7 +1853,7 @@ _create_instance() {
 }
 
 phase_create_instances() {
-    log_phase "Phase 11: Create Stack Instances"
+    log_phase "Phase 9: Create Stack Instances"
 
     if _phase_done "create_instances"; then
         log_skip "create_instances" "already completed in a previous run (state file) — not re-running"
@@ -2052,10 +2055,10 @@ phase_rolling_migrate() {
 }
 
 # ============================================================
-# Phase 12 — Verify
+# Phase 10 — Verify
 # ============================================================
 phase_verify() {
-    log_phase "Phase 12: Verify All Instances"
+    log_phase "Phase 10: Verify All Instances"
 
     if _phase_done "verify"; then
         log_skip "verify" "already completed in a previous run (state file) — not re-running"
@@ -2098,7 +2101,7 @@ phase_verify() {
 
 # ============================================================
 # ============================================================
-# Phase 13 — Patch Source Role ARNs
+# Phase 11 — Patch Source Role ARNs
 # ============================================================
 
 # Patch Sumo source roleARNs for a single (account, region) instance.
@@ -2396,7 +2399,7 @@ _verify_instance() {
         _verify_warn "  ${key}: Sources alive ${alive}/${total} — some may still be initialising."
     fi
 
-    # V4–V6 — S3 wiring, using the per-region buckets captured in Phase 2
+    # V4–V6 — S3 wiring, using the per-region buckets captured in Phase 1
     local bucket_alb bucket_ct bucket_elb
     bucket_alb=$( echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].alb        // ""' )
     bucket_ct=$(  echo "$ACCOUNT_BUCKET_MAP" | jq -r --arg k "$key" '.[$k].cloudtrail // ""' )
@@ -2422,7 +2425,7 @@ _reset_verify_for_rerun() {
 }
 
 phase_verify_sources() {
-    log_phase "Phase 13b: Verify Sources (role ARN, S3 wiring, CloudTrail)"
+    log_phase "Phase 11b: Verify Sources (role ARN, S3 wiring, CloudTrail)"
 
     if _phase_done "verify_sources"; then
         log_skip "verify_sources" "already completed in a previous run (state file) — not re-running"
@@ -2513,7 +2516,7 @@ _patch_roles_instance() {
 }
 
 phase_patch_role_arns() {
-    log_phase "Phase 13: Patch Sumo Source Role ARNs"
+    log_phase "Phase 11: Patch Sumo Source Role ARNs"
 
     if _phase_done "patch_role_arns"; then
         log_skip "patch_role_arns" "already completed in a previous run (state file) — not re-running"
@@ -2532,10 +2535,10 @@ phase_patch_role_arns() {
 }
 
 # ============================================================
-# Phase 14 — Report
+# Phase 12 — Report
 # ============================================================
 phase_report() {
-    log_phase "Phase 14: Migration Summary"
+    log_phase "Phase 12: Migration Summary"
     local total_instances
     total_instances=$( echo "$INSTANCES_JSON" | jq 'length' )
     local unique_accounts unique_regions
@@ -2551,7 +2554,7 @@ phase_report() {
         echo -e "${GREEN}  StackSet        : ${STACKSET_NAME}${NC}"
     fi
     echo -e "${GREEN}  AWSO version    : v${AWSO_VERSION:-unknown}${NC}"
-    echo -e "${GREEN}  Target version  : v3.0.0${NC}"
+    echo -e "${GREEN}  Target version  : ${TARGET_VERSION}${NC}"
     echo -e "${GREEN}  Home region     : ${HOME_REGION}${NC}"
     echo -e "${GREEN}  Accounts        : ${unique_accounts}${NC}"
     echo -e "${GREEN}  Regions         : ${unique_regions}${NC}"
@@ -2595,11 +2598,11 @@ Required:
 Optional:
   -v AWSO_VERSION              AWSO version override: 2.12, 2.13, 2.14, 2.15 (auto-detected if omitted)
   -s, --stackset-name NAME       Existing StackSet name (default: SUMO-LOGIC-AWS-OBSERVABILITY)
-  -n, --new-stackset-name NAME   New StackSet name for select mode (default: <STACKSET_NAME>-V300)
+  -n, --new-stackset-name NAME   New StackSet name for select mode (default: sumologic-awso-${TARGET_VERSION//./})
   --admin-role-arn ARN       StackSet admin role ARN (auto-detected from existing StackSet)
   --execution-role NAME      StackSet execution role name (auto-detected, default: AWSControlTowerExecution)
   -p AWS_PROFILE             AWS CLI profile (default: default)
-  --install-apps YES|NO      Install Sumo Logic apps in v3.0.0 (default: No)
+  --install-apps YES|NO      Install Sumo Logic apps in ${TARGET_VERSION} (default: No)
   --concurrency N            MaxConcurrentCount for StackSet operations (default: 1)
   --failure-tolerance N      FailureToleranceCount for StackSet operations (default: 0)
   --dry-run                  Enumerate instances and map params without making changes
@@ -2609,7 +2612,7 @@ Optional:
                              Phases: validate enumerate map_params confirm update_rod delete_instances
                                      fer_cleanup metric_rules create_stackset
                                      create_instances verify patch_role_arns
-  --patch-roles-only         Skip to phase 13 (patch Sumo source role ARNs only)
+  --patch-roles-only         Skip to phase 11 (patch Sumo source role ARNs only)
   -h, --help                 Show this help
 
 Examples:
@@ -2702,8 +2705,10 @@ main() {
         RESUME=true
     fi
 
-    # Log file
-    LOG_FILE="./awso_stackset_migration_$( date +%Y%m%d_%H%M%S ).log"
+    # Log file: the state file's name with .log, so the two always pair up. A resumed run appends to the log of the run it
+    # continues (_log_to_file appends).
+    LOG_FILE="${STATE_FILE%.json}.log"
+    [[ "$LOG_FILE" != "$STATE_FILE" ]] || LOG_FILE="${STATE_FILE}.log"   # a state file name without .json
 
     echo -e "${BLUE}AWSO StackSet Migration v${SCRIPT_VERSION}${NC}"
     echo -e "${BLUE}Log file: ${LOG_FILE}${NC}"
