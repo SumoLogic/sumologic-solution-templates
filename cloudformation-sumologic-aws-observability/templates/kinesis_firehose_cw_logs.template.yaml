@@ -240,7 +240,9 @@ Resources:
               - "arn:${AWS::Partition}:s3:::${S3Bucket}"
               - S3Bucket: !Ref Section2bFailedDataS3Bucket
           CompressionFormat: UNCOMPRESSED
-          ErrorOutputPrefix: "SumoLogic-Kinesis-Failed-Logs/"
+          # The error type (http-endpoint-failed or processing-failed) is part of the path, as Sumo Logic
+          # S3 auto replay requires 'http-endpoint-failed/' in the source path expression.
+          ErrorOutputPrefix: "SumoLogic-Kinesis-Failed-Logs/!{firehose:error-output-type}/!{timestamp:yyyy/MM/dd}/"
           RoleARN: !GetAtt FirehoseLogsRole.Arn
           CloudWatchLoggingOptions:
             Enabled: true
